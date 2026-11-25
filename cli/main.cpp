@@ -451,7 +451,7 @@ static int cmd_extract(const std::string& archive_dir,
                        const std::string& out_dir,
                        bool concat, int concat_npad, bool emit_nmask,
                        const std::string& manifest_path,
-                       int n_threads, const std::string& not_found_path) {
+                       int n_threads, const std::string& not_found_path, bool unordered) {
     ExtractQuery q;
     q.min_completeness  = min_completeness;
     q.max_contamination = max_contamination;
@@ -532,9 +532,12 @@ static int cmd_extract(const std::string& archive_dir,
         namespace fs = std::filesystem;
         if (!out_dir.empty()) fs::create_directories(out_dir);
         const bool want_mask = out_dir.empty() && concat && emit_nmask;
-        // Single-stream output keeps accession-list order, so genomes are buffered by index.
-        std::vector<std::string> ordered(out_dir.empty() ? q.accessions.size() : 0);
+        // Single-stream output keeps accession-list order, so genomes are buffered by index,
+        // unless --unordered streams them as they are decoded.
+        const bool stream = out_dir.empty() && unordered;
+        std::vector<std::string> ordered(out_dir.empty() && !stream ? q.accessions.size() : 0);
         std::vector<RefMask> masks(want_mask ? q.accessions.size() : 0);
+        std::vector<size_t> emitted;
         std::vector<size_t> failed, write_failed;
         std::mutex mu;
         std::atomic<size_t> n{0};
@@ -549,6 +552,14 @@ static int cmd_extract(const std::string& archive_dir,
                     ? concat_contigs(eg.fasta, acc, concat_npad, want_mask ? &masks[idx] : nullptr)
                     : std::move(eg.fasta);
                 bytes_out += rec.size();
+                if (stream) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    out_stream->write(rec.data(), static_cast<std::streamsize>(rec.size()));
+                    if (!*out_stream) { write_failed.push_back(idx); return; }
+                    emitted.push_back(idx);
+                    ++n;
+                    return;
+                }
                 if (out_dir.empty()) { ordered[idx] = std::move(rec); ++n; return; }
                 const std::string p = (fs::path(out_dir) / (acc + ".fa")).string();
                 FILE* f = std::fopen(p.c_str(), "wb");
@@ -597,6 +608,12 @@ static int cmd_extract(const std::string& archive_dir,
         }
         if (want_mask && !out_fasta.empty() && out_fasta != "-") {
             std::string np = out_fasta + ".nmask";
+            if (stream) {
+                std::vector<RefMask> in_order;
+                in_order.reserve(emitted.size());
+                for (size_t i : emitted) in_order.push_back(std::move(masks[i]));
+                masks = std::move(in_order);
+            }
             if (write_nmask_file(np, masks))
                 spdlog::info("Wrote N-mask: {} ({} refs)", np, n.load());
         }
@@ -3897,6 +3914,10 @@ int main(int argc, char** argv) {
     int ext_threads = 8;
     extract->add_option("-t,--threads", ext_threads,
         "Threads for shard reads, decompression and file writes (default 8; NFS output scales to ~32)");
+    bool ext_unordered = false;
+    extract->add_flag("--unordered", ext_unordered,
+        "With -o: write genomes as they are decoded instead of in accession-list order "
+        "(memory stays bounded; the default buffers every genome)");
     std::string ext_not_found;
     extract->add_option("--not-found", ext_not_found,
         "Write accessions that were not extracted, with the reason, as TSV");
@@ -3911,7 +3932,7 @@ int main(int argc, char** argv) {
         std::exit(cmd_extract(ext_archive, ext_accessions, ext_acc_file,
                               ext_min_comp, ext_max_contam, ext_out, ext_out_dir,
                               ext_concat, ext_concat_ns, ext_nmask, ext_manifest,
-                              ext_threads, ext_not_found));
+                              ext_threads, ext_not_found, ext_unordered));
     });
 
     // genopack slice
