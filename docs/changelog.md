@@ -25,7 +25,7 @@
 ### dedup
 
 - The sequence hash no longer depends on contig order: each contig is hashed and the sorted contig hashes are hashed. Before, two copies of an assembly with reordered contigs were reported as `distinct` and both stayed.
-- The kept copy is chosen by accession: `GCF_` before `GCA_` before any other name, then the smallest accession. Before, the highest completeness won, so which of a GCF/GCA pair survived varied from set to set.
+- The kept copy is chosen by accession: `GCF_` before `GCA_` before any other name, then the smallest accession; `--prefer` and `--demote` change the prefix order. Before, the highest completeness won, so which of a GCF/GCA pair survived varied from set to set.
 - `dedup` accepts a directory of `part_*.gpk` and compares genomes across parts; `-t` hashes parts in parallel. The groups TSV has a new `part` column.
 - `dedup` confirms fingerprint + length candidates by an XXH3-128 hash of the decoded residues before tombstoning, so genomes that only share a sketch minimum are no longer removed.
 - Candidates are sorted by fingerprint then length; before, equal-fingerprint genomes of different lengths could separate true duplicates so they were never compared.

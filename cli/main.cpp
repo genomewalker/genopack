@@ -902,14 +902,21 @@ static XXH128_hash_t sequence_hash(const std::string& fasta) {
     return XXH3_128bits(contigs.data(), contigs.size() * sizeof(XXH128_hash_t));
 }
 
-// Which copy of a duplicate set survives: RefSeq, then GenBank, then any other name.
-static int dedup_source_rank(const std::string& accession) {
-    return accession.rfind("GCF_", 0) == 0 ? 0 : accession.rfind("GCA_", 0) == 0 ? 1 : 2;
+// Which copy of a duplicate set survives: lowest rank. Preferred prefixes in their order, then any other
+// name, then demoted prefixes in their order.
+static size_t dedup_source_rank(const std::string& accession, const std::vector<std::string>& prefer,
+                                const std::vector<std::string>& demote) {
+    for (size_t i = 0; i < prefer.size(); ++i)
+        if (accession.rfind(prefer[i], 0) == 0) return i;
+    for (size_t i = 0; i < demote.size(); ++i)
+        if (accession.rfind(demote[i], 0) == 0) return prefer.size() + 1 + i;
+    return prefer.size();
 }
 
 // Candidates share (oph_fingerprint, genome_length) across all parts; only those with equal sequence
 // hashes are removed. Each part is hashed by one thread on its own reader.
-static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::string& groups_path, int threads) {
+static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::string& groups_path, int threads,
+                     const std::vector<std::string>& prefer, const std::vector<std::string>& demote) {
     ArchiveSetReader reader;
     reader.open(archive_path);
     const size_t n_parts = reader.part_count();
@@ -971,8 +978,8 @@ static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::s
     for (size_t g = 0; g < ranges.size(); ++g) {
         std::vector<const Cand*> members;
         for (size_t k = ranges[g].first; k < ranges[g].second; ++k) members.push_back(&all[k]);
-        std::sort(members.begin(), members.end(), [](const Cand* a, const Cand* b) {
-            int ra = dedup_source_rank(a->accession), rb = dedup_source_rank(b->accession);
+        std::sort(members.begin(), members.end(), [&](const Cand* a, const Cand* b) {
+            size_t ra = dedup_source_rank(a->accession, prefer, demote), rb = dedup_source_rank(b->accession, prefer, demote);
             return std::tie(a->hash.high64, a->hash.low64, ra, a->accession, a->part, a->meta.genome_id)
                  < std::tie(b->hash.high64, b->hash.low64, rb, b->accession, b->part, b->meta.genome_id);
         });
@@ -4138,20 +4145,25 @@ int main(int argc, char** argv) {
     // genopack dedup
     auto* dedup_cmd = app.add_subcommand("dedup",
         "Tombstone genomes whose sequence equals another's, within and across parts: candidates share sketch "
-        "fingerprint and length, removal needs equal contig sets; a GCF_ copy is kept before a GCA_ copy "
-        "before any other name, then the smallest accession");
+        "fingerprint and length, removal needs equal contig sets; the kept copy is chosen by accession prefix "
+        "(--prefer, then any other name, then --demote), then the smallest accession");
     std::string dedup_archive;
     std::string dedup_groups = "dedup_groups.tsv";
     bool dedup_dry_run = false;
     int dedup_threads = 1;
+    std::vector<std::string> dedup_prefer = {"GCF_", "GCA_"}, dedup_demote;
     dedup_cmd->add_option("archive", dedup_archive, "Path to .gpk archive or a directory of part_*.gpk")->required();
     dedup_cmd->add_flag("--dry-run", dedup_dry_run, "Write the groups TSV without tombstoning");
     dedup_cmd->add_option("--groups", dedup_groups,
         "Group-to-accession TSV: every candidate genome with its part, sequence hash and action (keep/remove/distinct)")
         ->capture_default_str();
     dedup_cmd->add_option("-t,--threads", dedup_threads, "Parts hashed in parallel")->capture_default_str();
+    dedup_cmd->add_option("--prefer", dedup_prefer, "Accession prefixes kept first, in this order")
+        ->delimiter(',')->capture_default_str();
+    dedup_cmd->add_option("--demote", dedup_demote, "Accession prefixes kept only when no other copy exists, in this order")
+        ->delimiter(',');
     dedup_cmd->callback([&]() {
-        std::exit(cmd_dedup(dedup_archive, dedup_dry_run, dedup_groups, dedup_threads));
+        std::exit(cmd_dedup(dedup_archive, dedup_dry_run, dedup_groups, dedup_threads, dedup_prefer, dedup_demote));
     });
 
     // genopack rm

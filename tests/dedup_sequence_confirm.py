@@ -103,16 +103,16 @@ with tempfile.TemporaryDirectory(prefix='genopack-dedup-', dir=sys.argv[2]) as t
     again = groups(pack, 'again.tsv', '--dry-run')
     assert {acc: r['action'] for acc, r in again.items()} == dict.fromkeys(('B1', 'B2', GCF, 'SPLIT'), 'distinct'), again
 
-    # Two parts: the kept copy of A is in part 1, the kept copy of C in part 0.
+    # Two parts: the kept copy of A is in part 1, the kept copy of C in part 0 (C3, since C1 is demoted).
     parts = d / 'parts'
     parts.mkdir()
     build(parts / 'part_0.gpk', genomes)
     build(parts / 'part_1.gpk', part1)
-    x = groups(parts, 'cross.tsv', '--threads', 2)
+    x = groups(parts, 'cross.tsv', '--threads', 2, '--demote', 'A,C1')   # C1 is kept only if it has no twin
     assert {acc: r['action'] for acc, r in x.items()} == {
-        **expected, 'GCF_000000002.1': 'keep', 'A1': 'remove', 'Z9': 'remove'}, x
+        **expected, 'GCF_000000002.1': 'keep', 'A1': 'remove', 'C1': 'remove', 'C3': 'keep', 'Z9': 'remove'}, x
     assert x['Z9']['part'] == 'part_1.gpk' and x['C1']['part'] == 'part_0.gpk', x
-    assert live(parts / 'part_0.gpk') == {'B1', 'B2', 'C1', 'C2', GCF, 'SPLIT'}
+    assert live(parts / 'part_0.gpk') == {'B1', 'B2', 'C3', 'C2', GCF, 'SPLIT'}
     assert live(parts / 'part_1.gpk') == {'GCF_000000002.1'}
 
 print('dedup_sequence_confirm: PASS')

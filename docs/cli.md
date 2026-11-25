@@ -229,10 +229,12 @@ genopack dedup parts_dir/ --dry-run -t 12               # all part_*.gpk compare
 | `--dry-run` | off | Write the groups TSV and change nothing |
 | `--groups` | `dedup_groups.tsv` | Group-to-accession TSV, written on every run |
 | `-t / --threads` | 1 | Parts hashed in parallel (one thread per part) |
+| `--prefer` | `GCF_,GCA_` | Accession prefixes kept first, in this order |
+| `--demote` | none | Accession prefixes kept only when no other copy exists, in this order |
 
 The archive is one `.gpk` or a directory of `part_*.gpk`; with a directory, duplicates are found across parts and each part gets its own tombstones. Genomes already tombstoned are skipped. Candidates are genomes with equal OPH fingerprint and genome length. Each candidate's FASTA is decoded and hashed: every contig's residues get an XXH3-128 hash (header lines and line breaks are ignored), and the sorted contig hashes are hashed again. Two genomes with the same contigs in a different order are therefore duplicates; the same residues split at different contig boundaries are not. Residue case is hashed as stored, so a soft-masked copy is not a duplicate, and a reverse-complemented contig is not matched.
 
-In each duplicate set one genome is kept: an accession starting with `GCF_` before one starting with `GCA_` before any other name, then the smallest accession. Completeness is not used. The rest are tombstoned in a new TOMB section; physical bytes are reclaimed only by `repack`.
+In each duplicate set one genome is kept: the first `--prefer` prefix that matches (default `GCF_` before `GCA_`), before any other name, before a `--demote` prefix, then the smallest accession. `--demote GCMeta_` keeps the original accession over an aggregator catalogue's copy. Completeness is not used. The rest are tombstoned in a new TOMB section; physical bytes are reclaimed only by `repack`.
 
 The groups TSV has one row per candidate genome: `candidate_group`, `part`, `genome_id`, `accession`, `genome_length`, `oph_fingerprint`, `sequence_hash`, `completeness`, `action`. `part` is the file name of the archive holding the genome; `genome_id` is local to it. `action` is `keep`, `remove`, or `distinct` (shares fingerprint and length but no other candidate has its sequence).
 
