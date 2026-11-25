@@ -422,25 +422,26 @@ static std::string concat_contigs(const std::string& fasta,
 static bool write_nmask_file(const std::string& path, const std::vector<RefMask>& masks) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
+    bool ok = true;
+    auto put = [&](const void* p, size_t n) { ok = ok && fwrite(p, 1, n, f) == n; };
     const char magic[8] = {'K','N','M','A','S','K','0','1'};
-    fwrite(magic, 1, 8, f);
+    put(magic, 8);
     uint32_t n = 0;
     for (const auto& m : masks) if (!m.accession.empty()) n++;
-    fwrite(&n, 4, 1, f);
+    put(&n, 4);
     for (const auto& m : masks) {
         if (m.accession.empty()) continue;
         uint16_t nl = (uint16_t)m.accession.size();
-        fwrite(&nl, 2, 1, f); fwrite(m.accession.data(), 1, nl, f);
-        fwrite(&m.effective_len, 4, 1, f);
-        uint32_t ns = (uint32_t)m.seg_start.size(); fwrite(&ns, 4, 1, f);
+        put(&nl, 2); put(m.accession.data(), nl);
+        put(&m.effective_len, 4);
+        uint32_t ns = (uint32_t)m.seg_start.size(); put(&ns, 4);
         for (uint32_t k = 0; k < ns; k++) {
-            fwrite(&m.seg_start[k], 4, 1, f);
-            fwrite(&m.seg_len[k],   4, 1, f);
-            fwrite(&m.n_prefix[k],  4, 1, f);
+            put(&m.seg_start[k], 4);
+            put(&m.seg_len[k],   4);
+            put(&m.n_prefix[k],  4);
         }
     }
-    fclose(f);
-    return true;
+    return (fclose(f) == 0) && ok;
 }
 
 static int cmd_extract(const std::string& archive_dir,
@@ -556,7 +557,7 @@ static int cmd_extract(const std::string& archive_dir,
                     std::lock_guard<std::mutex> lk(mu);
                     out_stream->write(rec.data(), static_cast<std::streamsize>(rec.size()));
                     if (!*out_stream) { write_failed.push_back(idx); return; }
-                    emitted.push_back(idx);
+                    if (want_mask) emitted.push_back(idx);
                     ++n;
                     return;
                 }
@@ -614,8 +615,8 @@ static int cmd_extract(const std::string& archive_dir,
                 for (size_t i : emitted) in_order.push_back(std::move(masks[i]));
                 masks = std::move(in_order);
             }
-            if (write_nmask_file(np, masks))
-                spdlog::info("Wrote N-mask: {} ({} refs)", np, n.load());
+            if (!write_nmask_file(np, masks)) { spdlog::error("Cannot write: {}", np); return 1; }
+            spdlog::info("Wrote N-mask: {} ({} refs)", np, n.load());
         }
         // Absent and tombstoned accessions are reported, not fatal; I/O and decode errors are.
         if (!write_failed.empty() || !failed.empty()) return 1;
@@ -3917,7 +3918,7 @@ int main(int argc, char** argv) {
     bool ext_unordered = false;
     extract->add_flag("--unordered", ext_unordered,
         "With -o: write genomes as they are decoded instead of in accession-list order "
-        "(memory stays bounded; the default buffers every genome)");
+        "(FASTA payload is not buffered; the default holds every genome until the end)");
     std::string ext_not_found;
     extract->add_option("--not-found", ext_not_found,
         "Write accessions that were not extracted, with the reason, as TSV");

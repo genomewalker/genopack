@@ -163,7 +163,7 @@ genopack extract mydb.gpk [filters] -o out.fasta
 | `--nmask` | With `--concat-contigs` and `-o`: also write `<out>.nmask` (per-reference effective length + N-intervals, for kaiku) |
 | `--manifest FILE` | Per-genome property TSV (bp, n_contigs, gc, completeness, contamination, oph_fingerprint, taxonomy) for the selected accessions, or the whole catalog when none are given. Metadata-only without `-o`; with `-o` it is written in the same pass as the FASTA |
 | `-t / --threads INT` | Threads for shard reads, decompression and file writes (default 8) |
-| `--unordered` | With `-o`: write genomes as they are decoded instead of in accession-list order. Memory stays bounded by the shards in flight; the default buffers every genome until the end |
+| `--unordered` | With `-o`: write genomes as they are decoded instead of in accession-list order. FASTA records are not held in memory (with `--nmask`, the per-genome N-intervals are); the default holds every genome until the end |
 | `--not-found FILE` | TSV of accessions that were not extracted, with the reason: `absent` (in no part), `tombstoned`, `decode_failed` or `write_failed` |
 
 With accessions, every name is resolved from the indexes first. Each shard holding a requested genome is read once with a single large read, and shards from all parts are decoded in parallel. Absent and tombstoned accessions are listed at the end and do not change the exit status; the log shows the first 20, and `--not-found` lists all of them. Decode and write failures exit 1. `--output-dir` writes a repeated accession once.
