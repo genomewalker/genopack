@@ -40,6 +40,7 @@ public:
     ArchiveSetReader& operator=(ArchiveSetReader&&) noexcept;
 
     void open(const std::filesystem::path& path);
+    void open(const std::filesystem::path& path, OpenMode mode);
     void close();
     bool is_open() const;
 
@@ -140,5 +141,6 @@ private:
 
 // Detects layout, opens accordingly. Throws std::runtime_error on failure.
 ArchiveSetReader open_archive_auto(const std::filesystem::path& path);
+ArchiveSetReader open_archive_auto(const std::filesystem::path& path, OpenMode mode);
 
 } // namespace genopack

@@ -29,6 +29,12 @@ namespace genopack {
 
 // ── ArchiveReader ─────────────────────────────────────────────────────────────
 
+// Lookup opens only what accession -> genome fetch and per-genome metadata need:
+// catalog, shard directory, ACCX, TAXN, TXDB and tombstones. Every other section
+// stays unloaded and its accessors report it absent. On a cold NFS cache this
+// skips minutes of reads of sketch, covariance and quality sections.
+enum class OpenMode { Full, Lookup };
+
 class ArchiveReader {
 public:
     ArchiveReader();
@@ -37,6 +43,7 @@ public:
     ArchiveReader& operator=(const ArchiveReader&) = delete;
 
     void open(const std::filesystem::path& archive_dir);
+    void open(const std::filesystem::path& archive_dir, OpenMode mode);
     void close();
     bool is_open() const;
 

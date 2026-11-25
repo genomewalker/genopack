@@ -123,7 +123,9 @@ ArchiveSetReader::~ArchiveSetReader() = default;
 ArchiveSetReader::ArchiveSetReader(ArchiveSetReader&&) noexcept = default;
 ArchiveSetReader& ArchiveSetReader::operator=(ArchiveSetReader&&) noexcept = default;
 
-void ArchiveSetReader::open(const fs::path& path) {
+void ArchiveSetReader::open(const fs::path& path) { open(path, OpenMode::Full); }
+
+void ArchiveSetReader::open(const fs::path& path, OpenMode mode) {
     close();
     if (!fs::exists(path))
         throw std::runtime_error("archive path does not exist: " + path.string());
@@ -148,7 +150,7 @@ void ArchiveSetReader::open(const fs::path& path) {
     try {
         run_bounded(part_paths.size(), 16, [&](size_t i) {
             auto ar = std::make_unique<ArchiveReader>();
-            ar->open(part_paths[i]);
+            ar->open(part_paths[i], mode);
             impl_->parts[i] = std::move(ar);
         });
     } catch (...) { impl_->parts.clear(); throw; }
@@ -357,9 +359,11 @@ ArchiveSetReader::TaxonomySummary ArchiveSetReader::taxonomy_summary() const {
     return s;
 }
 
-ArchiveSetReader open_archive_auto(const fs::path& path) {
+ArchiveSetReader open_archive_auto(const fs::path& path) { return open_archive_auto(path, OpenMode::Full); }
+
+ArchiveSetReader open_archive_auto(const fs::path& path, OpenMode mode) {
     ArchiveSetReader r;
-    r.open(path);
+    r.open(path, mode);
     return r;
 }
 

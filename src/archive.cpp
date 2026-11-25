@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -229,7 +230,7 @@ struct ArchiveReader::Impl {
         return buf;
     }
 
-    void open_gpk(const std::filesystem::path& path) {
+    void open_gpk(const std::filesystem::path& path, OpenMode mode) {
         mmap_.open(path);
 
         // Read FileHeader from mmap offset 0 — always a warm page, no fault.
@@ -299,8 +300,31 @@ struct ArchiveReader::Impl {
             }
         }
 
-        prefetch_sections(mmap_.fd(), toc_, {SEC_CATL, SEC_ACCX, SEC_GIDX, SEC_QCOL, SEC_TAXN});
+        // Phases slower than 1 s are logged once: on a cold NFS cache the mmap walks
+        // of some sections cost minutes, and this names them.
+        auto t_phase = std::chrono::steady_clock::now();
+        std::string slow_phases;
+        auto phase = [&](const char* name) {
+            const auto now = std::chrono::steady_clock::now();
+            const double s = std::chrono::duration<double>(now - t_phase).count();
+            if (s >= 1.0) slow_phases += fmt::format(" {}={:.1f}s", name, s);
+            t_phase = now;
+        };
+        auto finish = [&]() {
+            live_count_  = toc_.header.live_genome_count;
+            total_count_ = toc_.header.total_genome_count;
+            generation_  = toc_.header.generation;
+            open_  = true;
+            spdlog::info("genopack opened: {} genomes, {} shards, gen {}",
+                         live_count_, n_shards_, generation_);
+            if (!slow_phases.empty()) spdlog::info("genopack open slow phases:{}", slow_phases);
+        };
+        if (mode == OpenMode::Lookup)
+            prefetch_sections(mmap_.fd(), toc_, {SEC_CATL, SEC_ACCX});
+        else
+            prefetch_sections(mmap_.fd(), toc_, {SEC_CATL, SEC_ACCX, SEC_GIDX, SEC_QCOL, SEC_TAXN});
 
+        phase("prefetch");
         // Load catalog fragments (all CATL sections)
         for (auto* sd : toc_.find_by_type(SEC_CATL)) {
             catalog_.add_fragment(mmap_.data(), sd->file_offset, sd->compressed_size);
@@ -312,6 +336,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("CATL");
         // Index shard sections by shard_id (aux0)
         n_shards_ = 0;
         for (auto& sd : toc_.sections) {
@@ -322,6 +347,43 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("shard_index");
+        // Load accession index from all ACCX sections.
+        // Keep readers alive so lookups use the mmap directly (no string copies).
+        // genome_accession_map_ stores const char* into the mmap string area.
+        for (auto* sd : toc_.find_by_type(SEC_ACCX)) {
+            accx_readers_.emplace_back();
+            accx_readers_.back().open(mmap_.data(), sd->file_offset, sd->compressed_size);
+            accx_readers_.back().scan([&](std::string_view acc, GenomeId gid) {
+                genome_accession_map_[gid] = acc.data(); // points into mmap string area
+            });
+        }
+
+        phase("ACCX");
+        // Open TAXN readers eagerly — each open() sets 5 pointers into the existing mmap,
+        // O(1) work, zero heap allocation. Replaces the old lazy ~900 MB taxonomy_map_ copy.
+
+        for (auto* sd : toc_.find_by_type(SEC_TAXN)) {
+            taxn_readers_.emplace_back();
+            taxn_readers_.back().open(mmap_.data(), sd->file_offset, sd->compressed_size);
+        }
+
+        phase("TAXN");
+        // Index TXDB sections by section_id
+        for (auto* sd : toc_.find_by_type(SEC_TXDB)) {
+            txdb_descs_[sd->section_id] = sd;
+        }
+
+        phase("TXDB");
+        // Load tombstones from all TOMB sections
+        for (auto* sd : toc_.find_by_type(SEC_TOMB)) {
+            tombstones_.emplace_back();
+            tombstones_.back().open(mmap_.data(), sd->file_offset, sd->compressed_size);
+            tombstones_.back().scan([&](GenomeId gid) { tombstones_idx_.insert(gid); });
+        }
+
+        phase("TOMB");
+        if (mode == OpenMode::Lookup) { finish(); return; }
         // Load GIDX section (highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -338,6 +400,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("GIDX");
         // Load GSTX section (highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -358,6 +421,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("GSTX");
         // Load GCOV section (highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -381,6 +445,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("GCOV");
         // Load FCOV section (per-family covariance; highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -401,6 +466,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("FCOV");
         // Load FMHR section (highest section_id wins; zero-copy — points into mmap)
         {
             uint64_t best_id = 0;
@@ -418,6 +484,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("FMHR");
         // Load CORE section (highest section_id wins; zero-copy — points into mmap)
         {
             uint64_t best_id = 0;
@@ -435,6 +502,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("CORE");
         // Load PCORE section (unified dense per-genus aamer ref; highest id wins).
         {
             uint64_t best_id = 0;
@@ -452,6 +520,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("PCORE");
         // Load GAMI v2 section (precomputed GMI; highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -470,6 +539,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("GAMI");
         // Load BPRM section (self-describing build params; highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -487,6 +557,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("BPRM");
         // Load QUAL section (highest section_id wins)
         {
             uint64_t best_id = 0;
@@ -510,6 +581,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("QUAL");
         // Load QCOL section (intrinsic quality, columnar; highest section_id wins,
         // zero-copy into mmap). Supersedes legacy SEC_QUAL when present.
         {
@@ -528,6 +600,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("QCOL");
         // Load XQAL section (external quality, columnar; highest section_id wins).
         {
             uint64_t best_id = 0;
@@ -545,6 +618,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("XQAL");
         // Load CQAL section (calibrated/fused quality, columnar; highest id wins).
         {
             uint64_t best_id = 0;
@@ -562,6 +636,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("CQAL");
         // Load PROF section (named reporting/fusion profiles; highest id wins).
         {
             uint64_t best_id = 0;
@@ -579,6 +654,7 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("PROF");
         // Load QCONTIG section (per-contig quality overlay; highest id wins).
         {
             uint64_t best_id = 0;
@@ -596,41 +672,12 @@ struct ArchiveReader::Impl {
             }
         }
 
+        phase("QCONTIG");
         // Load CIDX sections (contig accession → genome_id)
         for (auto* sd : toc_.find_by_type(SEC_CIDX))
             cidx_.add_section(mmap_.data(), sd->file_offset, sd->compressed_size);
 
-        // Load accession index from all ACCX sections.
-        // Keep readers alive so lookups use the mmap directly (no string copies).
-        // genome_accession_map_ stores const char* into the mmap string area.
-        for (auto* sd : toc_.find_by_type(SEC_ACCX)) {
-            accx_readers_.emplace_back();
-            accx_readers_.back().open(mmap_.data(), sd->file_offset, sd->compressed_size);
-            accx_readers_.back().scan([&](std::string_view acc, GenomeId gid) {
-                genome_accession_map_[gid] = acc.data(); // points into mmap string area
-            });
-        }
-
-        // Open TAXN readers eagerly — each open() sets 5 pointers into the existing mmap,
-        // O(1) work, zero heap allocation. Replaces the old lazy ~900 MB taxonomy_map_ copy.
-
-        for (auto* sd : toc_.find_by_type(SEC_TAXN)) {
-            taxn_readers_.emplace_back();
-            taxn_readers_.back().open(mmap_.data(), sd->file_offset, sd->compressed_size);
-        }
-
-        // Index TXDB sections by section_id
-        for (auto* sd : toc_.find_by_type(SEC_TXDB)) {
-            txdb_descs_[sd->section_id] = sd;
-        }
-
-        // Load tombstones from all TOMB sections
-        for (auto* sd : toc_.find_by_type(SEC_TOMB)) {
-            tombstones_.emplace_back();
-            tombstones_.back().open(mmap_.data(), sd->file_offset, sd->compressed_size);
-            tombstones_.back().scan([&](GenomeId gid) { tombstones_idx_.insert(gid); });
-        }
-
+        phase("CIDX");
         // Load all KMRX sections (merged archives have one per original part).
         // kmer_profile() searches all readers so merged archives work correctly.
         {
@@ -642,6 +689,7 @@ struct ArchiveReader::Impl {
             has_kmrx_ = !kmrx_readers_.empty();
         }
 
+        phase("KMRX");
         // Record SKCH section locations for lazy loading on first sketch_for call.
         // Use peek_params() to read kmer_sizes[] without full decompression.
         {
@@ -656,16 +704,11 @@ struct ArchiveReader::Impl {
                 spdlog::info("SKCH: {} section(s) deferred", skch_descs_.size());
         }
 
-        live_count_  = toc_.header.live_genome_count;
-        total_count_ = toc_.header.total_genome_count;
-        generation_  = toc_.header.generation;
-
-        open_  = true;
-        spdlog::info("genopack opened: {} genomes, {} shards, gen {}",
-                     live_count_, n_shards_, generation_);
+        phase("SKCH");
+        finish();
     }
 
-    void open(const std::filesystem::path& path) {
+    void open(const std::filesystem::path& path, OpenMode mode) {
         // Reset all state before loading the new archive so that reusing the same
         // ArchiveReader instance across multiple open() calls never leaks stale data.
         if (open_) {
@@ -733,7 +776,7 @@ struct ArchiveReader::Impl {
         if (!std::filesystem::exists(gpk) && gpk.extension() != ".gpk")
             gpk = std::filesystem::path(path.string() + ".gpk");
 
-        open_gpk(gpk);
+        open_gpk(gpk, mode);
     }
 
     // ── shard access ────────────────────────────────────────────────────
@@ -900,7 +943,8 @@ struct ArchiveReader::Impl {
 ArchiveReader::ArchiveReader()  : impl_(std::make_unique<Impl>()) {}
 ArchiveReader::~ArchiveReader() = default;
 
-void ArchiveReader::open(const std::filesystem::path& path) { impl_->open(path); }
+void ArchiveReader::open(const std::filesystem::path& path) { impl_->open(path, OpenMode::Full); }
+void ArchiveReader::open(const std::filesystem::path& path, OpenMode mode) { impl_->open(path, mode); }
 
 void ArchiveReader::close() {
     impl_->mmap_.close();

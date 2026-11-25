@@ -452,11 +452,6 @@ static int cmd_extract(const std::string& archive_dir,
                        bool concat, int concat_npad, bool emit_nmask,
                        const std::string& manifest_path,
                        int n_threads, const std::string& not_found_path) {
-    const auto t_open = std::chrono::steady_clock::now();
-    ArchiveSetReader ar = open_archive_auto(archive_dir);
-    spdlog::info("Opened {} part(s) in {:.1f} s", ar.part_count(),
-                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count());
-
     ExtractQuery q;
     q.min_completeness  = min_completeness;
     q.max_contamination = max_contamination;
@@ -469,6 +464,13 @@ static int cmd_extract(const std::string& archive_dir,
         while (std::getline(af, line))
             if (!line.empty()) q.accessions.push_back(line);
     }
+
+    // An accession list needs only the lookup sections; the filter path reads quality columns.
+    const auto t_open = std::chrono::steady_clock::now();
+    ArchiveSetReader ar = open_archive_auto(archive_dir,
+                                            q.accessions.empty() ? OpenMode::Full : OpenMode::Lookup);
+    spdlog::info("Opened {} part(s) in {:.1f} s", ar.part_count(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count());
 
     // --manifest: per-genome property TSV from METADATA ONLY (ACCX+CATL+TAXN, no sequence
     // decompression). Everything needed to plan a partition (bp for bp-balance, oph_fingerprint
