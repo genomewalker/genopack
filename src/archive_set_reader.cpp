@@ -3,12 +3,16 @@
 #include "genopack/txdb.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <functional>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -45,6 +49,35 @@ std::vector<fs::path> discover_parts(const fs::path& dir) {
         return a < b;
     });
     return out;
+}
+
+// Runs fn(i) for i in [0, n) on up to n_threads threads; joins every launched
+// thread even when a launch fails, and rethrows the first exception.
+void run_bounded(size_t n, int n_threads, const std::function<void(size_t)>& fn) {
+    std::atomic<size_t> next{0};
+    std::exception_ptr first;
+    std::mutex mu;
+    auto loop = [&]() {
+        for (size_t k; (k = next.fetch_add(1)) < n;) {
+            try { fn(k); } catch (...) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!first) first = std::current_exception();
+                next = n;
+            }
+        }
+    };
+    std::vector<std::thread> ts;
+    const size_t want = std::min<size_t>(n, static_cast<size_t>(std::max(1, n_threads)));
+    try {
+        for (size_t t = 1; t < want; ++t) ts.emplace_back(loop);
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!first) first = std::current_exception();
+        next = n;
+    }
+    loop();
+    for (auto& t : ts) t.join();
+    if (first) std::rethrow_exception(first);
 }
 
 } // namespace
@@ -109,12 +142,16 @@ void ArchiveSetReader::open(const fs::path& path) {
         multipart = true;
     }
 
-    impl_->parts.reserve(part_paths.size());
-    for (const auto& pp : part_paths) {
-        auto ar = std::make_unique<ArchiveReader>();
-        ar->open(pp);
-        impl_->parts.push_back(std::move(ar));
-    }
+    // Parts open concurrently: each open is a handful of independent large preads,
+    // so on NFS the set costs about one part's latency instead of the sum.
+    impl_->parts.resize(part_paths.size());
+    try {
+        run_bounded(part_paths.size(), 16, [&](size_t i) {
+            auto ar = std::make_unique<ArchiveReader>();
+            ar->open(part_paths[i]);
+            impl_->parts[i] = std::move(ar);
+        });
+    } catch (...) { impl_->parts.clear(); throw; }
     impl_->part_paths = std::move(part_paths);
     impl_->multipart  = multipart;
     impl_->tax_cache.assign(impl_->parts.size(), std::nullopt);
@@ -358,5 +395,44 @@ void ArchiveSetReader::visit_shard_batches(
             cb(batch);
         });
     }
+}
+
+ArchiveSetReader::VisitReport ArchiveSetReader::visit_genomes_parallel(
+    const std::vector<std::string>& accessions, int n_threads,
+    const std::function<void(size_t, ExtractedGenome&)>& cb) const
+{
+    VisitReport rep;
+    const auto& parts = impl_->parts;
+    std::vector<std::vector<std::pair<size_t, std::string_view>>> by_part(parts.size());
+    for (size_t i = 0; i < accessions.size(); ++i) {
+        bool live = false;
+        for (size_t pi = 0; pi < parts.size() && !live; ++pi) {
+            if (parts[pi]->genome_meta_by_accession(accessions[i]).has_value()) {
+                by_part[pi].push_back({i, accessions[i]});
+                live = true;
+            }
+        }
+        if (live) continue;
+        bool indexed = std::any_of(parts.begin(), parts.end(),
+            [&](const auto& p) { return p->accession_in_index(accessions[i]); });
+        (indexed ? rep.tombstoned : rep.absent).push_back(i);
+    }
+
+    std::vector<std::pair<size_t, ArchiveReader::ShardTask>> tasks;
+    for (size_t pi = 0; pi < parts.size(); ++pi)
+        for (auto& t : parts[pi]->plan_shard_tasks(by_part[pi]))
+            tasks.push_back({pi, std::move(t)});
+    rep.shards_read = tasks.size();
+    for (const auto& [pi, t] : tasks) rep.bytes_read += t.size;
+    if (tasks.empty()) return rep;
+
+    n_threads = std::max(1, n_threads);
+    const int outer = std::min<int>(n_threads, static_cast<int>(tasks.size()));
+    const int inner = std::max(1, n_threads / outer);
+    run_bounded(tasks.size(), outer, [&](size_t k) {
+        std::vector<uint8_t> buf;
+        parts[tasks[k].first]->run_shard_task(tasks[k].second, buf, inner, cb);
+    });
+    return rep;
 }
 } // namespace genopack

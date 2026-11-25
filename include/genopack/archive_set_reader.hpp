@@ -87,6 +87,21 @@ public:
         const std::vector<std::string>& accessions,
         const std::function<void(ShardBatch&)>& cb) const;
 
+    // Resolves every accession up front (first part holding a live copy, as
+    // visit_shard_batches does), then reads each needed shard once and decodes
+    // shards from all parts on n_threads workers. cb(index, genome) runs on the
+    // workers and must be thread-safe; a genome whose decode failed arrives with
+    // empty fasta. Returns how each unresolved accession was classified.
+    struct VisitReport {
+        std::vector<size_t> absent;      // in no part's ACCX
+        std::vector<size_t> tombstoned;  // only tombstoned copies
+        uint64_t shards_read = 0;
+        uint64_t bytes_read  = 0;
+    };
+    VisitReport visit_genomes_parallel(
+        const std::vector<std::string>& accessions, int n_threads,
+        const std::function<void(size_t, ExtractedGenome&)>& cb) const;
+
     std::optional<std::string>
     fetch_sequence_slice_by_accession(std::string_view accession,
                                       uint64_t start,

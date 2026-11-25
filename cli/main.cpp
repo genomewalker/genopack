@@ -53,6 +53,8 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
 #include <filesystem>
@@ -448,8 +450,12 @@ static int cmd_extract(const std::string& archive_dir,
                        const std::string& out_fasta,
                        const std::string& out_dir,
                        bool concat, int concat_npad, bool emit_nmask,
-                       const std::string& manifest_path = "") {
+                       const std::string& manifest_path,
+                       int n_threads, const std::string& not_found_path) {
+    const auto t_open = std::chrono::steady_clock::now();
     ArchiveSetReader ar = open_archive_auto(archive_dir);
+    spdlog::info("Opened {} part(s) in {:.1f} s", ar.part_count(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count());
 
     ExtractQuery q;
     q.min_completeness  = min_completeness;
@@ -498,66 +504,102 @@ static int cmd_extract(const std::string& archive_dir,
         if (out_fasta.empty() && out_dir.empty()) return 0;
     }
 
-    // --output-dir: write one {accession}.fa per genome, open archive once
+    if (!out_dir.empty() && q.accessions.empty()) {
+        spdlog::error("--output-dir requires --accession or --accessions-file");
+        return 1;
+    }
+    // One {accession}.fa per name: a repeated accession would race two writers on one file.
     if (!out_dir.empty()) {
-        namespace fs = std::filesystem;
-        fs::create_directories(out_dir);
-        if (q.accessions.empty()) {
-            spdlog::error("--output-dir requires --accession or --accessions-file");
-            return 1;
-        }
-        size_t written = 0;
-        ar.visit_shard_batches(q.accessions, [&](ArchiveSetReader::ShardBatch& batch) {
-            for (auto& [idx, eg] : batch) {
-                if (eg.fasta.empty()) {
-                    spdlog::warn("Accession not found or deleted: {}", q.accessions[idx]);
-                    continue;
-                }
-                auto p = fs::path(out_dir) / (q.accessions[idx] + ".fa");
-                std::ofstream of(p);
-                if (!of) { spdlog::error("Cannot write: {}", p.string()); return; }
-                if (concat) of << concat_contigs(eg.fasta, q.accessions[idx], concat_npad);
-                else        of << eg.fasta;
-                ++written;
-            }
-        });
-        spdlog::info("Extracted {} genomes to {}", written, out_dir);
-        return 0;
+        std::unordered_set<std::string> seen;
+        std::vector<std::string> uniq;
+        for (auto& a : q.accessions) if (seen.insert(a).second) uniq.push_back(std::move(a));
+        if (uniq.size() < q.accessions.size())
+            spdlog::warn("Ignoring {} repeated accession(s)", q.accessions.size() - uniq.size());
+        q.accessions = std::move(uniq);
     }
 
     std::ostream* out_stream = &std::cout;
     std::ofstream out_file;
-    if (!out_fasta.empty() && out_fasta != "-") {
+    if (out_dir.empty() && !out_fasta.empty() && out_fasta != "-") {
         out_file.open(out_fasta);
         if (!out_file) { spdlog::error("Cannot open output: {}", out_fasta); return 1; }
         out_stream = &out_file;
     }
 
     if (!q.accessions.empty()) {
-        // Parallel batched fetch: shards are decompressed across threads inside
-        // visit_shard_batches; results are buffered by request index so the
-        // single-stream output stays in accession-list order.
-        std::vector<std::string> ordered(q.accessions.size());
-        std::vector<RefMask> masks(concat && emit_nmask ? q.accessions.size() : 0);
-        size_t n = 0;
-        ar.visit_shard_batches(q.accessions, [&](ArchiveSetReader::ShardBatch& batch) {
-            for (auto& [idx, eg] : batch) {
-                if (eg.fasta.empty()) {
-                    spdlog::warn("Accession not found or deleted: {}", q.accessions[idx]);
-                    continue;
-                }
-                RefMask* mp = (concat && emit_nmask) ? &masks[idx] : nullptr;
-                ordered[idx] = concat ? concat_contigs(eg.fasta, q.accessions[idx], concat_npad, mp)
-                                      : std::move(eg.fasta);
-            }
-        });
-        for (auto& f : ordered) if (!f.empty()) { *out_stream << f; ++n; }
-        spdlog::info("Extracted {} genomes", n);
-        if (concat && emit_nmask && !out_fasta.empty() && out_fasta != "-") {
+        namespace fs = std::filesystem;
+        if (!out_dir.empty()) fs::create_directories(out_dir);
+        const bool want_mask = out_dir.empty() && concat && emit_nmask;
+        // Single-stream output keeps accession-list order, so genomes are buffered by index.
+        std::vector<std::string> ordered(out_dir.empty() ? q.accessions.size() : 0);
+        std::vector<RefMask> masks(want_mask ? q.accessions.size() : 0);
+        std::vector<size_t> failed, write_failed;
+        std::mutex mu;
+        std::atomic<size_t> n{0};
+        std::atomic<uint64_t> bytes_out{0};
+        const auto t0 = std::chrono::steady_clock::now();
+
+        auto rep = ar.visit_genomes_parallel(q.accessions, n_threads,
+            [&](size_t idx, ExtractedGenome& eg) {
+                if (eg.fasta.empty()) { std::lock_guard<std::mutex> lk(mu); failed.push_back(idx); return; }
+                const auto& acc = q.accessions[idx];
+                std::string rec = concat
+                    ? concat_contigs(eg.fasta, acc, concat_npad, want_mask ? &masks[idx] : nullptr)
+                    : std::move(eg.fasta);
+                bytes_out += rec.size();
+                if (out_dir.empty()) { ordered[idx] = std::move(rec); ++n; return; }
+                const std::string p = (fs::path(out_dir) / (acc + ".fa")).string();
+                FILE* f = std::fopen(p.c_str(), "wb");
+                bool ok = f && std::fwrite(rec.data(), 1, rec.size(), f) == rec.size();
+                if (f) ok = (std::fclose(f) == 0) && ok;
+                if (ok) { ++n; return; }
+                std::lock_guard<std::mutex> lk(mu);
+                write_failed.push_back(idx);
+            });
+        if (out_dir.empty()) {
+            for (auto& f : ordered) if (!f.empty()) *out_stream << f;
+            out_stream->flush();
+            if (!*out_stream) { spdlog::error("Cannot write: {}", out_fasta.empty() ? "-" : out_fasta); return 1; }
+        }
+
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        spdlog::info("Extracted {} genomes{} in {:.1f} s ({:.1f} genomes/s, {} threads); "
+                     "read {} shards / {:.1f} MB, wrote {:.1f} MB",
+                     n.load(), out_dir.empty() ? "" : " to " + out_dir, dt, n / std::max(dt, 1e-9),
+                     n_threads, rep.shards_read, rep.bytes_read / 1e6, bytes_out / 1e6);
+
+        std::vector<std::pair<size_t, const char*>> missing;
+        for (size_t i : rep.absent)     missing.push_back({i, "absent"});
+        for (size_t i : rep.tombstoned) missing.push_back({i, "tombstoned"});
+        for (size_t i : failed)         missing.push_back({i, "decode_failed"});
+        for (size_t i : write_failed)   missing.push_back({i, "write_failed"});
+        std::sort(missing.begin(), missing.end());
+        if (!missing.empty()) {
+            spdlog::warn("{} accession(s) not extracted: {} absent from every part, {} only tombstoned, "
+                         "{} failed to decode, {} failed to write",
+                         missing.size(), rep.absent.size(), rep.tombstoned.size(),
+                         failed.size(), write_failed.size());
+            constexpr size_t kShow = 20;
+            for (size_t k = 0; k < std::min(kShow, missing.size()); ++k)
+                spdlog::warn("  {}\t{}", q.accessions[missing[k].first], missing[k].second);
+            if (missing.size() > kShow)
+                spdlog::warn("  ... {} more{}", missing.size() - kShow,
+                             not_found_path.empty() ? " (list them all with --not-found FILE)" : "");
+        }
+        if (!not_found_path.empty()) {
+            std::ofstream nf(not_found_path);
+            if (!nf) { spdlog::error("Cannot write: {}", not_found_path); return 1; }
+            for (auto& [i, why] : missing) nf << q.accessions[i] << '\t' << why << '\n';
+            nf.close();
+            if (!nf) { spdlog::error("Cannot write: {}", not_found_path); return 1; }
+        }
+        if (want_mask && !out_fasta.empty() && out_fasta != "-") {
             std::string np = out_fasta + ".nmask";
             if (write_nmask_file(np, masks))
-                spdlog::info("Wrote N-mask: {} ({} refs)", np, n);
+                spdlog::info("Wrote N-mask: {} ({} refs)", np, n.load());
         }
+        // Absent and tombstoned accessions are reported, not fatal; I/O and decode errors are.
+        if (!write_failed.empty() || !failed.empty()) return 1;
     } else {
         std::vector<ExtractedGenome> results = ar.extract(q);
         spdlog::info("Extracted {} genomes", results.size());
@@ -3850,6 +3892,12 @@ int main(int argc, char** argv) {
         "With --concat-contigs and -o: also write <out>.nmask (per-ref effective len + N-intervals for kaiku)");
     extract->add_option("--concat-ns", ext_concat_ns,
         "N-run length between contigs (default 300; must exceed the longest read)");
+    int ext_threads = 8;
+    extract->add_option("-t,--threads", ext_threads,
+        "Threads for shard reads, decompression and file writes (default 8; NFS output scales to ~32)");
+    std::string ext_not_found;
+    extract->add_option("--not-found", ext_not_found,
+        "Write accessions that were not extracted, with the reason, as TSV");
     std::string ext_manifest;
     extract->add_option("--manifest", ext_manifest,
         "Write per-genome property TSV (bp, n_contigs, gc, completeness, contamination, "
@@ -3860,7 +3908,8 @@ int main(int argc, char** argv) {
     extract->callback([&]() {
         std::exit(cmd_extract(ext_archive, ext_accessions, ext_acc_file,
                               ext_min_comp, ext_max_contam, ext_out, ext_out_dir,
-                              ext_concat, ext_concat_ns, ext_nmask, ext_manifest));
+                              ext_concat, ext_concat_ns, ext_nmask, ext_manifest,
+                              ext_threads, ext_not_found));
     });
 
     // genopack slice

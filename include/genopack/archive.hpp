@@ -92,6 +92,26 @@ public:
         const std::vector<std::string>& accessions,
         int n_readers,
         const std::function<void(ShardBatch&)>& cb) const;
+
+    // One shard's worth of requested genomes, for callers that schedule shards themselves.
+    struct ShardTask {
+        uint32_t shard_id = 0;
+        uint64_t file_offset = 0;
+        uint64_t size = 0;
+        std::vector<std::pair<size_t, GenomeId>> reqs; // (caller index, genome id)
+    };
+    // Groups live accessions (as visit_shard_batches resolves them: ACCX, then CATL shard_id)
+    // by shard, ordered by file offset. reqs[i] = (caller index, accession).
+    std::vector<ShardTask> plan_shard_tasks(
+        const std::vector<std::pair<size_t, std::string_view>>& reqs) const;
+    // Reads the task's shard with one pread into buf and decodes its genomes with
+    // n_threads; cb(caller index, genome) runs on the decoding threads. A genome whose
+    // decode throws is delivered with empty fasta. Thread-safe for distinct bufs.
+    void run_shard_task(const ShardTask& task, std::vector<uint8_t>& buf, int n_threads,
+                        const std::function<void(size_t, ExtractedGenome&)>& cb) const;
+    // True when ACCX holds the accession, tombstoned or not.
+    bool accession_in_index(std::string_view accession) const;
+
     std::optional<std::string> fetch_sequence_slice_by_accession(std::string_view accession,
                                                                  uint64_t start,
                                                                  uint64_t length) const;

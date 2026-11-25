@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1361,6 +1362,84 @@ void ArchiveReader::visit_shard_batches_parallel(
 
     for (auto& w : workers) w.join();
     if (first_error) std::rethrow_exception(first_error);
+}
+
+std::vector<ArchiveReader::ShardTask> ArchiveReader::plan_shard_tasks(
+    const std::vector<std::pair<size_t, std::string_view>>& reqs) const
+{
+    std::unordered_map<uint32_t, size_t> slot;
+    std::vector<ShardTask> tasks;
+    for (const auto& [idx, acc] : reqs) {
+        auto gid = impl_->find_accession(acc);
+        if (!gid) continue;
+        auto meta_it = impl_->genome_meta_map_.find(*gid);
+        if (meta_it == impl_->genome_meta_map_.end()) continue;
+        const uint32_t sid = meta_it->second->shard_id;
+        auto [it, fresh] = slot.emplace(sid, tasks.size());
+        if (fresh) {
+            auto d = impl_->shard_descs_.find(sid);
+            if (d == impl_->shard_descs_.end())
+                throw std::runtime_error("Shard " + std::to_string(sid) + " not found");
+            tasks.push_back({sid, d->second->file_offset, d->second->compressed_size, {}});
+        }
+        tasks[it->second].reqs.push_back({idx, *gid});
+    }
+    std::sort(tasks.begin(), tasks.end(),
+              [](const ShardTask& a, const ShardTask& b) { return a.file_offset < b.file_offset; });
+    return tasks;
+}
+
+void ArchiveReader::run_shard_task(const ShardTask& task, std::vector<uint8_t>& buf, int n_threads,
+                                   const std::function<void(size_t, ExtractedGenome&)>& cb) const
+{
+    buf.resize(task.size);
+    const int fd = impl_->mmap_.fd();
+    uint8_t* p   = buf.data();
+    off_t    pos = static_cast<off_t>(task.file_offset);
+    size_t   rem = task.size;
+    while (rem > 0) {
+        ssize_t r = ::pread(fd, p, rem, pos);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("genopack pread failed: " + std::string(strerror(errno)));
+        }
+        if (r == 0) throw std::runtime_error("genopack pread: unexpected EOF");
+        p += r; pos += r; rem -= static_cast<size_t>(r);
+    }
+    ShardReader shard;
+    shard.open(buf.data(), 0, buf.size());
+
+    // Exceptions cannot cross the OpenMP region: keep the first and rethrow after it.
+    const int n_reqs = static_cast<int>(task.reqs.size());
+    std::exception_ptr first;
+    std::mutex mu;
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(std::max(1, std::min(n_reqs, n_threads)))
+    for (int j = 0; j < n_reqs; ++j) {
+        try {
+            const auto& [idx, gid] = task.reqs[static_cast<size_t>(j)];
+            ExtractedGenome eg;
+            eg.meta = *impl_->genome_meta_map_.at(gid);
+            try {
+                eg.fasta = shard.fetch_genome(gid);
+            } catch (const std::exception&) {
+                eg.fasta.clear();
+            }
+            auto acc_it = impl_->genome_accession_map_.find(gid);
+            if (acc_it != impl_->genome_accession_map_.end())
+                eg.accession = std::string(acc_it->second);
+            cb(idx, eg);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!first) first = std::current_exception();
+        }
+    }
+    if (first) std::rethrow_exception(first);
+}
+
+bool ArchiveReader::accession_in_index(std::string_view accession) const {
+    for (const auto& r : impl_->accx_readers_)
+        if (r.find(accession)) return true;
+    return false;
 }
 
 std::optional<std::string> ArchiveReader::fetch_sequence_slice_by_accession(
