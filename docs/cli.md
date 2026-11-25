@@ -221,16 +221,20 @@ Tombstone genomes whose sequence equals another genome's, keeping one copy.
 ```bash
 genopack dedup mydb.gpk --dry-run --groups groups.tsv   # review first
 genopack dedup mydb.gpk --groups removed.tsv
+genopack dedup parts_dir/ --dry-run -t 12               # all part_*.gpk compared together
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--dry-run` | off | Write the groups TSV and change nothing |
 | `--groups` | `dedup_groups.tsv` | Group-to-accession TSV, written on every run |
+| `-t / --threads` | 1 | Parts hashed in parallel (one thread per part) |
 
-Genomes already tombstoned are skipped. Candidates are genomes with equal OPH fingerprint and genome length. Each candidate's FASTA is decoded and hashed (XXH3-128 over residues only: header lines and line breaks are ignored, contig boundaries are kept). Only candidates with equal hashes are duplicates. In each duplicate set the genome with the highest completeness is kept (ties: lowest genome_id) and the rest are tombstoned in a new TOMB section; physical bytes are reclaimed only by `repack`. Residue case is hashed as stored, so a soft-masked copy is not a duplicate.
+The archive is one `.gpk` or a directory of `part_*.gpk`; with a directory, duplicates are found across parts and each part gets its own tombstones. Genomes already tombstoned are skipped. Candidates are genomes with equal OPH fingerprint and genome length. Each candidate's FASTA is decoded and hashed: every contig's residues get an XXH3-128 hash (header lines and line breaks are ignored), and the sorted contig hashes are hashed again. Two genomes with the same contigs in a different order are therefore duplicates; the same residues split at different contig boundaries are not. Residue case is hashed as stored, so a soft-masked copy is not a duplicate, and a reverse-complemented contig is not matched.
 
-The groups TSV has one row per candidate genome: `candidate_group`, `genome_id`, `accession`, `genome_length`, `oph_fingerprint`, `sequence_hash`, `completeness`, `action`. `action` is `keep`, `remove`, or `distinct` (shares fingerprint and length but no other candidate has its sequence).
+In each duplicate set one genome is kept: an accession starting with `GCF_` before one starting with `GCA_` before any other name, then the smallest accession. Completeness is not used. The rest are tombstoned in a new TOMB section; physical bytes are reclaimed only by `repack`.
+
+The groups TSV has one row per candidate genome: `candidate_group`, `part`, `genome_id`, `accession`, `genome_length`, `oph_fingerprint`, `sequence_hash`, `completeness`, `action`. `part` is the file name of the archive holding the genome; `genome_id` is local to it. `action` is `keep`, `remove`, or `distinct` (shares fingerprint and length but no other candidate has its sequence).
 
 ---
 

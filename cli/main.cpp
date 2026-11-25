@@ -874,111 +874,154 @@ static int cmd_inspect(const std::string& path, bool json) {
 }
 
 // ── genopack dedup ─────────────────────────────────────────────────────────────
-// Residues only: header lines and line breaks are skipped, a '>' marks each contig start.
+// Residues only: header lines and line breaks are skipped. Each contig is hashed on its own and the sorted
+// contig hashes are hashed, so contig order does not matter but contig boundaries do.
 static XXH128_hash_t sequence_hash(const std::string& fasta) {
+    std::vector<XXH128_hash_t> contigs;
     XXH3_state_t* st = XXH3_createState();
-    XXH3_128bits_reset(st);
+    bool open = false;
     size_t pos = 0;
     while (pos < fasta.size()) {
         size_t eol = fasta.find('\n', pos);
         if (eol == std::string::npos) eol = fasta.size();
         size_t end = eol;
         if (end > pos && fasta[end - 1] == '\r') --end;
-        if (fasta[pos] == '>') XXH3_128bits_update(st, ">", 1);
-        else XXH3_128bits_update(st, fasta.data() + pos, end - pos);
+        if (fasta[pos] == '>' || !open) {
+            if (open) contigs.push_back(XXH3_128bits_digest(st));
+            XXH3_128bits_reset(st);
+            open = true;
+        }
+        if (fasta[pos] != '>') XXH3_128bits_update(st, fasta.data() + pos, end - pos);
         pos = eol + 1;
     }
-    XXH128_hash_t h = XXH3_128bits_digest(st);
+    if (open) contigs.push_back(XXH3_128bits_digest(st));
     XXH3_freeState(st);
-    return h;
+    std::sort(contigs.begin(), contigs.end(), [](const XXH128_hash_t& a, const XXH128_hash_t& b) {
+        return std::tie(a.high64, a.low64) < std::tie(b.high64, b.low64);
+    });
+    return XXH3_128bits(contigs.data(), contigs.size() * sizeof(XXH128_hash_t));
 }
 
-// Candidates share (oph_fingerprint, genome_length); only those with equal sequence hashes are removed.
-static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::string& groups_path) {
-    ArchiveReader reader;
+// Which copy of a duplicate set survives: RefSeq, then GenBank, then any other name.
+static int dedup_source_rank(const std::string& accession) {
+    return accession.rfind("GCF_", 0) == 0 ? 0 : accession.rfind("GCA_", 0) == 0 ? 1 : 2;
+}
+
+// Candidates share (oph_fingerprint, genome_length) across all parts; only those with equal sequence
+// hashes are removed. Each part is hashed by one thread on its own reader.
+static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::string& groups_path, int threads) {
+    ArchiveSetReader reader;
     reader.open(archive_path);
+    const size_t n_parts = reader.part_count();
 
+    struct Cand { size_t part; GenomeMeta meta; std::string accession; XXH128_hash_t hash; };
+    std::vector<Cand> all;
     ExtractQuery q;
-    auto all = reader.filter_meta(q);
+    for (size_t p = 0; p < n_parts; ++p)
+        for (const GenomeMeta& m : reader.part(p).filter_meta(q))
+            if (!m.is_deleted() && !reader.part(p).is_deleted(m.genome_id))
+                all.push_back({p, m, {}, {}});
 
-    all.erase(std::remove_if(all.begin(), all.end(),
-        [&](const GenomeMeta& m){ return m.is_deleted() || reader.is_deleted(m.genome_id); }), all.end());
-
-    std::sort(all.begin(), all.end(), [](const GenomeMeta& a, const GenomeMeta& b) {
-        return std::tie(a.oph_fingerprint, a.genome_length, a.genome_id)
-             < std::tie(b.oph_fingerprint, b.genome_length, b.genome_id);
+    std::sort(all.begin(), all.end(), [](const Cand& a, const Cand& b) {
+        return std::tie(a.meta.oph_fingerprint, a.meta.genome_length, a.part, a.meta.genome_id)
+             < std::tie(b.meta.oph_fingerprint, b.meta.genome_length, b.part, b.meta.genome_id);
     });
 
-    std::ofstream tsv(groups_path);
-    if (!tsv) throw std::runtime_error("dedup: cannot write " + groups_path);
-    tsv << "candidate_group\tgenome_id\taccession\tgenome_length\toph_fingerprint\tsequence_hash\tcompleteness\taction\n";
-
-    std::vector<GenomeId> to_tombstone;
-    size_t n_candidate_groups = 0, n_dup_groups = 0, n_distinct = 0;
-
-    size_t i = 0;
-    while (i < all.size()) {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    std::vector<std::vector<size_t>> to_hash(n_parts);
+    for (size_t i = 0; i < all.size();) {
         size_t j = i + 1;
         while (j < all.size()
-               && all[j].oph_fingerprint == all[i].oph_fingerprint
-               && all[j].genome_length   == all[i].genome_length) {
+               && all[j].meta.oph_fingerprint == all[i].meta.oph_fingerprint
+               && all[j].meta.genome_length   == all[i].meta.genome_length) {
             ++j;
         }
         if (j > i + 1) {
-            ++n_candidate_groups;
-            struct Member { const GenomeMeta* meta; std::string accession; XXH128_hash_t hash; };
-            std::vector<Member> members;
-            for (size_t k = i; k < j; ++k) {
-                auto eg = reader.fetch_genome(all[k].genome_id);
-                if (!eg) throw std::runtime_error("dedup: cannot fetch genome " + std::to_string(all[k].genome_id));
-                members.push_back({&all[k], eg->accession, sequence_hash(eg->fasta)});
-            }
-            std::stable_sort(members.begin(), members.end(), [](const Member& a, const Member& b) {
-                return std::tie(a.hash.high64, a.hash.low64) < std::tie(b.hash.high64, b.hash.low64);
-            });
-            size_t a = 0;
-            while (a < members.size()) {
-                size_t b = a + 1;
-                while (b < members.size() && XXH128_isEqual(members[b].hash, members[a].hash)) ++b;
-                size_t keep = a;
-                for (size_t k = a + 1; k < b; ++k)
-                    if (members[k].meta->completeness_x10 > members[keep].meta->completeness_x10)
-                        keep = k;
-                if (b > a + 1) ++n_dup_groups; else ++n_distinct;
-                for (size_t k = a; k < b; ++k) {
-                    const Member& m = members[k];
-                    const char* action = b == a + 1 ? "distinct" : k == keep ? "keep" : "remove";
-                    if (k != keep) to_tombstone.push_back(m.meta->genome_id);
-                    char fp[17], hx[33];
-                    std::snprintf(fp, sizeof fp, "%016llx", (unsigned long long)m.meta->oph_fingerprint);
-                    std::snprintf(hx, sizeof hx, "%016llx%016llx",
-                                  (unsigned long long)m.hash.high64, (unsigned long long)m.hash.low64);
-                    tsv << n_candidate_groups << '\t' << m.meta->genome_id << '\t' << m.accession << '\t'
-                        << m.meta->genome_length << '\t' << fp << '\t' << hx << '\t'
-                        << m.meta->completeness_x10 / 10.0 << '\t' << action << '\n';
-                }
-                a = b;
-            }
+            ranges.emplace_back(i, j);
+            for (size_t k = i; k < j; ++k) to_hash[all[k].part].push_back(k);
         }
         i = j;
     }
+
+    std::vector<std::string> errors(n_parts);
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(std::max(1, threads))
+    for (size_t p = 0; p < n_parts; ++p) {
+        try {
+            for (size_t k : to_hash[p]) {
+                auto eg = reader.part(p).fetch_genome(all[k].meta.genome_id);
+                if (!eg) throw std::runtime_error("cannot fetch genome " + std::to_string(all[k].meta.genome_id));
+                all[k].accession = eg->accession;
+                all[k].hash = sequence_hash(eg->fasta);
+            }
+        } catch (const std::exception& e) {
+            errors[p] = e.what();
+        }
+    }
+    for (size_t p = 0; p < n_parts; ++p)
+        if (!errors[p].empty())
+            throw std::runtime_error("dedup: " + reader.part_paths()[p].string() + ": " + errors[p]);
+
+    std::ofstream tsv(groups_path);
+    if (!tsv) throw std::runtime_error("dedup: cannot write " + groups_path);
+    tsv << "candidate_group\tpart\tgenome_id\taccession\tgenome_length\toph_fingerprint\tsequence_hash\tcompleteness\taction\n";
+
+    std::vector<std::vector<GenomeId>> to_tombstone(n_parts);
+    size_t n_dup_groups = 0, n_cross_part = 0, n_distinct = 0, n_remove = 0;
+
+    for (size_t g = 0; g < ranges.size(); ++g) {
+        std::vector<const Cand*> members;
+        for (size_t k = ranges[g].first; k < ranges[g].second; ++k) members.push_back(&all[k]);
+        std::sort(members.begin(), members.end(), [](const Cand* a, const Cand* b) {
+            int ra = dedup_source_rank(a->accession), rb = dedup_source_rank(b->accession);
+            return std::tie(a->hash.high64, a->hash.low64, ra, a->accession, a->part, a->meta.genome_id)
+                 < std::tie(b->hash.high64, b->hash.low64, rb, b->accession, b->part, b->meta.genome_id);
+        });
+        size_t a = 0;
+        while (a < members.size()) {
+            size_t b = a + 1;
+            bool cross = false;
+            while (b < members.size() && XXH128_isEqual(members[b]->hash, members[a]->hash)) {
+                cross |= members[b]->part != members[a]->part;
+                ++b;
+            }
+            if (b > a + 1) { ++n_dup_groups; n_cross_part += cross; } else ++n_distinct;
+            for (size_t k = a; k < b; ++k) {
+                const Cand& m = *members[k];
+                const char* action = b == a + 1 ? "distinct" : k == a ? "keep" : "remove";
+                if (k != a) { to_tombstone[m.part].push_back(m.meta.genome_id); ++n_remove; }
+                char fp[17], hx[33];
+                std::snprintf(fp, sizeof fp, "%016llx", (unsigned long long)m.meta.oph_fingerprint);
+                std::snprintf(hx, sizeof hx, "%016llx%016llx",
+                              (unsigned long long)m.hash.high64, (unsigned long long)m.hash.low64);
+                tsv << g + 1 << '\t' << reader.part_paths()[m.part].filename().string() << '\t'
+                    << m.meta.genome_id << '\t' << m.accession << '\t'
+                    << m.meta.genome_length << '\t' << fp << '\t' << hx << '\t'
+                    << m.meta.completeness_x10 / 10.0 << '\t' << action << '\n';
+            }
+            a = b;
+        }
+    }
     tsv.close();
 
-    spdlog::info("dedup: scanned {} genomes, {} fingerprint+length candidate groups, "
-                 "{} confirmed by sequence hash, {} candidates distinct, {} to remove; groups written to {}",
-                 all.size(), n_candidate_groups, n_dup_groups, n_distinct, to_tombstone.size(), groups_path);
+    spdlog::info("dedup: scanned {} genomes in {} part(s), {} fingerprint+length candidate groups, "
+                 "{} confirmed by sequence hash ({} spanning parts), {} candidates distinct, {} to remove; "
+                 "groups written to {}",
+                 all.size(), n_parts, ranges.size(), n_dup_groups, n_cross_part, n_distinct, n_remove, groups_path);
 
-    if (dry_run || to_tombstone.empty()) {
+    if (dry_run || n_remove == 0) {
         if (dry_run) spdlog::info("dedup: dry-run, no changes made");
         return 0;
     }
 
-    ArchiveAppender appender(archive_path);
-    for (GenomeId id : to_tombstone)
-        appender.remove(id);
-    appender.commit();
+    for (size_t p = 0; p < n_parts; ++p) {
+        if (to_tombstone[p].empty()) continue;
+        ArchiveAppender appender(reader.part_paths()[p]);
+        for (GenomeId id : to_tombstone[p])
+            appender.remove(id);
+        appender.commit();
+    }
 
-    spdlog::info("dedup: tombstoned {} duplicates", to_tombstone.size());
+    spdlog::info("dedup: tombstoned {} duplicates", n_remove);
     return 0;
 }
 
@@ -4094,18 +4137,21 @@ int main(int argc, char** argv) {
 
     // genopack dedup
     auto* dedup_cmd = app.add_subcommand("dedup",
-        "Tombstone genomes whose sequence equals another's: candidates share sketch fingerprint and length, "
-        "removal needs equal sequence hashes; the highest-completeness copy is kept");
+        "Tombstone genomes whose sequence equals another's, within and across parts: candidates share sketch "
+        "fingerprint and length, removal needs equal contig sets; a GCF_ copy is kept before a GCA_ copy "
+        "before any other name, then the smallest accession");
     std::string dedup_archive;
     std::string dedup_groups = "dedup_groups.tsv";
     bool dedup_dry_run = false;
-    dedup_cmd->add_option("archive", dedup_archive, "Path to .gpk archive")->required();
+    int dedup_threads = 1;
+    dedup_cmd->add_option("archive", dedup_archive, "Path to .gpk archive or a directory of part_*.gpk")->required();
     dedup_cmd->add_flag("--dry-run", dedup_dry_run, "Write the groups TSV without tombstoning");
     dedup_cmd->add_option("--groups", dedup_groups,
-        "Group-to-accession TSV: every candidate genome with its sequence hash and action (keep/remove/distinct)")
+        "Group-to-accession TSV: every candidate genome with its part, sequence hash and action (keep/remove/distinct)")
         ->capture_default_str();
+    dedup_cmd->add_option("-t,--threads", dedup_threads, "Parts hashed in parallel")->capture_default_str();
     dedup_cmd->callback([&]() {
-        std::exit(cmd_dedup(dedup_archive, dedup_dry_run, dedup_groups));
+        std::exit(cmd_dedup(dedup_archive, dedup_dry_run, dedup_groups, dedup_threads));
     });
 
     // genopack rm

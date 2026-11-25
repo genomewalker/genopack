@@ -172,6 +172,7 @@ bool ArchiveSetReader::is_open() const { return !impl_->parts.empty(); }
 bool ArchiveSetReader::is_multipart() const { return impl_->multipart; }
 size_t ArchiveSetReader::part_count() const { return impl_->parts.size(); }
 const std::vector<fs::path>& ArchiveSetReader::part_paths() const { return impl_->part_paths; }
+const ArchiveReader& ArchiveSetReader::part(size_t i) const { return *impl_->parts.at(i); }
 
 ArchiveReader::ArchiveStats ArchiveSetReader::archive_stats() const {
     ArchiveReader::ArchiveStats agg{};

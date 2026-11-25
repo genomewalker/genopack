@@ -47,6 +47,7 @@ public:
     bool   is_multipart() const;
     size_t part_count() const;
     const std::vector<std::filesystem::path>& part_paths() const;
+    const ArchiveReader& part(size_t i) const;
 
     // Aggregate stats: sums n_shards, n_genomes_total, n_genomes_live, raw_bp,
     // compressed_bytes; takes max(generation); recomputes compression_ratio.
