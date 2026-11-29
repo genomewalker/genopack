@@ -1,4 +1,5 @@
 #include "check/run_check.hpp"
+#include <genopack/source_signature.hpp>
 #include "check/pass_b.hpp"
 #include "run_ingest.hpp"
 #include "run_report.hpp"
@@ -55,6 +56,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <filesystem>
@@ -122,8 +124,12 @@ static int cmd_build(const std::string& input_tsv, const std::string& output_dir
                      std::string tmpdir = {},
                      bool build_tier  = false,
                      uint32_t pcore_frac = 100,
-                     std::string ncbi_taxdump = {}) {
+                     std::string ncbi_taxdump = {},
+                     const genopack::CoordinatorRange* coord_range = nullptr) {
     ArchiveBuilder::Config cfg;
+    if (coord_range) cfg.starting_genome_id = coord_range->first_genome;
+    const uint32_t first_shard = coord_range ? coord_range->first_shard : 0;
+    const uint32_t first_section = coord_range ? coord_range->first_section : 1;
     const bool explicit_codec = no_dict || ref_dict || delta || mem_delta;
     cfg.io_threads                        = static_cast<size_t>(std::max(1, threads));
     cfg.shard_cfg.compress_threads        = static_cast<size_t>(std::max(1, threads));
@@ -182,10 +188,10 @@ static int cmd_build(const std::string& input_tsv, const std::string& output_dir
         // Single process — parallelism is within the worker pool, no merge needed.
         cfg.from_gpk_source = from_gpk;
         // Reuse oracle: if params are unchanged, repack verbatim (no recompute).
-        if (genopack::from_gpk_try_verbatim_reuse(from_gpk, output_dir, cfg))
+        if (!coord_range && genopack::from_gpk_try_verbatim_reuse(from_gpk, output_dir, cfg))
             return 0;
         // Params changed — recompute by streaming decoded sequence from the shards.
-        ArchiveBuilder builder(output_dir, cfg);
+        ArchiveBuilder builder(output_dir, cfg, first_shard, first_section);
         builder.add_from_gpk(from_gpk);
         builder.finalize();
         return 0;
@@ -193,7 +199,7 @@ static int cmd_build(const std::string& input_tsv, const std::string& output_dir
 
     if (n_parallel <= 1) {
         // Single-process build
-        ArchiveBuilder builder(output_dir, cfg);
+        ArchiveBuilder builder(output_dir, cfg, first_shard, first_section);
         builder.add_from_tsv(input_tsv);
         builder.finalize();
         if (cfg.build_pcore)
@@ -224,7 +230,7 @@ static int cmd_build(const std::string& input_tsv, const std::string& output_dir
     std::vector<std::future<std::exception_ptr>> futs;
     futs.reserve(n_parts);
 
-    GenomeId gid_cursor = 1;
+    GenomeId gid_cursor = cfg.starting_genome_id;
     for (size_t p = 0; p < n_parts; ++p) {
         size_t start = (p * total) / n_parts;
         size_t end   = ((p + 1) * total) / n_parts;
@@ -255,7 +261,8 @@ static int cmd_build(const std::string& input_tsv, const std::string& output_dir
                             if (mm.size() >= sizeof(TailLocator)) {
                                 const auto* tail = mm.ptr_at<TailLocator>(
                                     mm.size() - sizeof(TailLocator));
-                                sealed = (tail->magic == GPKT_MAGIC);
+                                sealed = tail->magic == GPKT_MAGIC &&
+                                         has_complete_build_signatures(TocReader::read(mm));
                             }
                         } catch (...) {}
                         if (sealed) {
@@ -302,7 +309,8 @@ static int cmd_build(const std::string& input_tsv, const std::string& output_dir
     }
     spdlog::info("All {} parts built, merging…", part_paths.size());
 
-    merge_archives(part_paths, output_dir, /*remap_genome_ids=*/false, cfg.build_cidx);
+    merge_archives(part_paths, output_dir, /*remap_genome_ids=*/false, cfg.build_cidx, {}, {},
+                   first_shard, first_section);
 
     // Per-part GSTX/GCOV/QUAL are partial aggregates (a genus can span parts), so
     // merge drops them. Re-derive once on the merged corpus so the -p archive is
@@ -3659,6 +3667,50 @@ int main(int argc, char** argv) {
     CLI::App app{"genopack — genome archive"};
     app.require_subcommand(1);
 
+    std::string identity_archive, identity_output, identity_input, canonical_input, expected_directory;
+    uint32_t identity_part = 0;
+    for (bool canonical : {false, true}) {
+        auto* export_cmd = app.add_subcommand(canonical ? "source-canonicals" : "source-signatures",
+            canonical ? "Export live source-to-global canonical mappings as TSV" :
+                        "Export live source contig multiset signatures as TSV");
+        export_cmd->add_option("archive", identity_archive)->required();
+        export_cmd->add_option("-o,--output", identity_output, "Output TSV (default stdout)");
+        export_cmd->callback([&,canonical]() {
+            auto write = canonical ? genopack::export_source_canonicals : genopack::export_source_signatures;
+            if (identity_output.empty()) {
+                spdlog::set_level(spdlog::level::warn);
+                write(identity_archive, std::cout);
+            } else {
+                if (std::filesystem::exists(identity_output) &&
+                    std::filesystem::equivalent(identity_archive, identity_output))
+                    throw std::runtime_error("cannot write signature TSV over its source archive");
+                std::filesystem::path temp = identity_output + ".partial." + std::to_string(::getpid());
+                try {
+                    std::ofstream out(temp);
+                    out.exceptions(std::ios::failbit | std::ios::badbit);
+                    write(identity_archive, out);
+                    out.close();
+                    std::filesystem::rename(temp, identity_output);
+                } catch (...) {
+                    std::error_code ec;
+                    std::filesystem::remove(temp, ec);
+                    throw;
+                }
+            }
+        });
+    }
+    auto* add_identity = app.add_subcommand("add-source-signatures",
+        "Attach verified live-source signatures and global canonical mappings to a staged GPK");
+    add_identity->add_option("archive", identity_archive)->required();
+    add_identity->add_option("--input", identity_input, "Source signature TSV")->required();
+    add_identity->add_option("--canonical-map", canonical_input, "Global canonical TSV for this part")->required();
+    add_identity->add_option("--part", identity_part, "Source part ordinal")->required();
+    add_identity->add_option("--expect-directory-sha256", expected_directory, "SHA256 of source active TOC plus tail")->required();
+    add_identity->callback([&]() {
+        genopack::update_source_identities(identity_archive, identity_input, canonical_input,
+                                           identity_part, expected_directory);
+    });
+
     // genopack build
     auto* build = app.add_subcommand("build", "Build a new archive from a genome TSV (default codec mode auto-selects plain vs delta)");
     std::string build_input, build_output;
@@ -3771,6 +3823,33 @@ int main(int argc, char** argv) {
         if (!build_coordinator.empty()) {
             // Coordinator mode: build to temp file, then transfer via NFS manifest.
             std::string tmp_output = build_output + ".coord_tmp";
+            std::string coord = build_coordinator;
+            if (coord.starts_with("nfs:")) coord.erase(0, 4);
+            auto colon = coord.find(':');
+            if (colon == std::string::npos)
+                throw std::runtime_error("--coordinator: expected manifest_dir:/output.gpk");
+            std::filesystem::path manifest_dir = coord.substr(0, colon);
+            std::filesystem::path out_path = coord.substr(colon + 1);
+            uint64_t count;
+            if (build_from_gpk.empty()) {
+                count = parse_tsv_records(build_input).size();
+            } else {
+                ArchiveReader src;
+                src.open(build_from_gpk, OpenMode::Lookup);
+                count = src.archive_stats().n_genomes_live;
+            }
+            char hostname[256]{};
+            if (::gethostname(hostname, sizeof(hostname) - 1) != 0)
+                throw std::runtime_error("cannot identify this coordinator worker");
+            auto key = std::string(hostname) + ":" + std::filesystem::absolute(tmp_output).string();
+            auto range = genopack::reserve_worker_range(manifest_dir, key, count);
+            auto slot_prefix = manifest_dir / std::to_string(range.slot);
+            std::unique_ptr<FILE, decltype(&std::fclose)> lease(
+                std::fopen((slot_prefix.string() + ".build.lock").c_str(), "a"), std::fclose);
+            if (!lease || ::flock(::fileno(lease.get()), LOCK_EX | LOCK_NB) != 0)
+                throw std::runtime_error("coordinator worker is already building this input");
+            if (std::filesystem::exists(slot_prefix.string() + ".done"))
+                throw std::runtime_error("coordinator worker already submitted to this manifest");
             int rc = cmd_build(build_input, tmp_output,
                                 build_threads, build_level, build_no_dict, build_ref_dict,
                                 build_delta, build_mem_delta, build_verbose, build_parallel,
@@ -3782,25 +3861,16 @@ int main(int argc, char** argv) {
                                 build_no_gstx, build_markers, build_from_gpk,
                                 build_micro_genus_threshold,
                                 build_contam_panel, build_pcore, build_thin, build_tmpdir,
-                                build_tier, build_pcore_frac, build_ncbi_taxdump);
+                                build_tier, build_pcore_frac, build_ncbi_taxdump, &range);
             if (rc != 0) std::exit(rc);
-            std::string hostname = "worker";
-            {
-                char buf[256] = {};
-                if (::gethostname(buf, sizeof(buf)) == 0) hostname = buf;
-            }
-            hostname += "_" + std::to_string(::getpid());
             std::string tmp_gpk = tmp_output + ".gpk";
-            // Strip legacy "nfs:" prefix if present
-            std::string coord = build_coordinator;
-            if (coord.substr(0, 4) == "nfs:")
-                coord = coord.substr(4);
-            auto colon = coord.find(':');
-            if (colon == std::string::npos)
-                throw std::runtime_error("--coordinator: expected manifest_dir:/output.gpk");
-            std::filesystem::path manifest_dir = coord.substr(0, colon);
-            std::filesystem::path out_path     = coord.substr(colon + 1);
-            genopack::transfer_nfs(tmp_gpk, manifest_dir, out_path, hostname);
+            MmapFileReader local;
+            local.open(tmp_gpk);
+            const auto sealed = TocReader::read(local);
+            for (const auto& sd : sealed.sections)
+                if (sd.section_id < range.first_section || sd.section_id >= range.section_limit)
+                    throw std::runtime_error("worker archive exceeds its reserved section range");
+            genopack::transfer_nfs(tmp_gpk, manifest_dir, out_path, std::to_string(range.slot));
             std::exit(0);
         }
         std::exit(cmd_build(build_input, build_output,

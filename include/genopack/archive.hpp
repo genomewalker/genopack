@@ -388,6 +388,8 @@ public:
 
     explicit ArchiveBuilder(const std::filesystem::path& archive_dir,
                             Config cfg = Config{});
+    ArchiveBuilder(const std::filesystem::path& archive_dir, Config cfg,
+                   uint32_t first_shard_id, uint32_t first_section_id);
     ~ArchiveBuilder();
 
     // Add all genomes from a TSV (accession, file_path [, completeness, contamination])

@@ -23,5 +23,9 @@ void merge_archives(const std::vector<std::filesystem::path>& inputs,
                     bool merge_cidx = true,
                     const std::string& spill_dir = {},
                     const std::string& ncbi_taxdump_dir = {});
+void merge_archives(const std::vector<std::filesystem::path>& inputs,
+                    const std::filesystem::path& output, bool remap_genome_ids, bool merge_cidx,
+                    const std::string& spill_dir, const std::string& ncbi_taxdump_dir,
+                    uint32_t first_shard_id, uint32_t first_section_id);
 
 } // namespace genopack

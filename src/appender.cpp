@@ -1,4 +1,5 @@
 #include <genopack/archive.hpp>
+#include <genopack/source_signature.hpp>
 #include <genopack/catalog.hpp>
 #include <genopack/cidx.hpp>
 #include <genopack/gidx.hpp>
@@ -83,8 +84,10 @@ struct ArchiveAppender::Impl {
             for (auto* sd : existing_toc_.find_by_type(SEC_ACCX)) {
                 AccessionIndexReader reader;
                 reader.open(mmap_dedup.data(), sd->file_offset, sd->compressed_size);
-                reader.scan([&](std::string_view acc, GenomeId) {
+                reader.scan([&](std::string_view acc, GenomeId id) {
                     existing_accessions.emplace(acc);
+                    if (id == UINT64_MAX) throw std::runtime_error("genome ID space exhausted");
+                    next_genome_id_ = std::max(next_genome_id_, id + 1);
                 });
             }
 
@@ -92,6 +95,7 @@ struct ArchiveAppender::Impl {
                 BuildRecord record;
                 GenomeId    genome_id;
                 FastaStats  stats;
+                SourceSignature signature;
             };
 
             std::vector<GenomeMeta1> work;
@@ -111,7 +115,8 @@ struct ArchiveAppender::Impl {
                     continue;
                 }
                 FastaStats stats = compute_fasta_stats(fasta);
-                work.push_back({r, gid++, stats});
+                auto signature = source_signature(gid, fasta);
+                work.push_back({r, gid++, stats, signature});
             }
             pending_add_.clear();
             if (n_dup_accession > 0)
@@ -181,6 +186,7 @@ struct ArchiveAppender::Impl {
             }
 
             std::vector<GenomeMeta>                         new_catalog_rows;
+            std::vector<SourceSignature> new_signatures;
             std::vector<std::pair<std::string, GenomeId>>   new_accessions;
             std::vector<std::pair<std::string, std::string>> new_taxonomies; // (accession, taxonomy)
             std::vector<std::pair<GenomeId, std::array<float,136>>> new_kmer_profiles;
@@ -253,6 +259,7 @@ struct ArchiveAppender::Impl {
                 shard_writer->add_genome(gw.genome_id, gw.stats.oph_fingerprint,
                                          fasta.data(), fasta.size());
                 new_catalog_rows.push_back(meta);
+                new_signatures.push_back(gw.signature);
                 new_accessions.emplace_back(gw.record.accession, gw.genome_id);
                 new_gidx_entries.emplace_back(gw.genome_id, current_shard_id, dir_idx);
                 new_kmer_profiles.emplace_back(gw.genome_id, gw.stats.kmer4_profile);
@@ -269,6 +276,7 @@ struct ArchiveAppender::Impl {
             if (!new_catalog_rows.empty()) {
                 CatalogSectionWriter csw;
                 for (const auto& m : new_catalog_rows) csw.add(m);
+                new_toc.add_section(write_source_signatures(writer, next_section_id++, new_signatures));
                 SectionDesc catl_sd = csw.finalize(writer, next_section_id++);
                 new_toc.add_section(catl_sd);
                 catalog_root_id  = catl_sd.section_id;

@@ -6,6 +6,8 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <iomanip>
 #include <unistd.h>
 
 #include <algorithm>
@@ -56,6 +58,47 @@ static SectionDesc decode_section(const std::string& hex) {
 
 } // anonymous namespace
 
+CoordinatorRange reserve_worker_range(const std::filesystem::path& dir, const std::string& key,
+                                      uint64_t count) {
+    if (count == 0 || count >= UINT32_MAX)
+        throw std::runtime_error("coordinator: invalid worker input count");
+    std::filesystem::create_directories(dir);
+    int fd = ::open((dir / "worker-ranges.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) throw std::runtime_error("cannot open coordinator registration lock");
+    struct Close { int fd; ~Close() { ::close(fd); } } guard{fd};
+    if (::flock(fd, LOCK_EX) != 0) throw std::runtime_error("cannot lock coordinator registration");
+    uint64_t genomes = 0, sections = 1;
+    for (uint32_t slot = 0;; ++slot) {
+        auto path = dir / (std::to_string(slot) + ".id-range");
+        uint64_t n = count;
+        std::string worker;
+        bool exists = std::filesystem::exists(path);
+        if (exists) {
+            std::ifstream in(path);
+            if (!(in >> n >> std::quoted(worker)) || !n || n >= UINT32_MAX)
+                throw std::runtime_error("invalid coordinator worker registration");
+        }
+        // At most one nonempty shard per input. Additional metadata sections
+        // include merged worker fragments; transfer validates the actual bound.
+        const uint64_t limit = sections + 2 * n + 256;
+        if (genomes + n >= UINT32_MAX || limit >= UINT32_MAX)
+            throw std::runtime_error("coordinator: archive exceeds native index ID capacity");
+        if (!exists || worker == key) {
+            if (n != count) throw std::runtime_error("coordinator input count changed for worker");
+            if (!exists) {
+                auto tmp = path.string() + ".partial";
+                std::ofstream out(tmp);
+                out.exceptions(std::ios::badbit | std::ios::failbit);
+                out << count << ' ' << std::quoted(key) << '\n'; out.close();
+                std::filesystem::rename(tmp, path);
+            }
+            return {slot, uint32_t(genomes + 1), uint32_t(genomes), uint32_t(sections), uint32_t(limit)};
+        }
+        genomes += n;
+        sections = limit;
+    }
+}
+
 
 // ── NFS manifest transfer (worker side) ───────────────────────────────────────
 
@@ -68,7 +111,7 @@ void transfer_nfs(const std::filesystem::path& tmp_gpk,
     Toc toc = TocReader::read(mmap);
 
     uint64_t total_bytes = 0;
-    for (auto& sd : toc.sections) total_bytes += sd.compressed_size;
+    for (auto& sd : toc.sections) total_bytes += (sd.compressed_size + 7) & ~uint64_t(7);
 
     // Write .pending atomically (coordinator reads total_bytes to allocate space)
     auto pending_tmp = manifest_dir / (worker_name + ".pending.tmp");
@@ -113,7 +156,7 @@ void transfer_nfs(const std::filesystem::path& tmp_gpk,
         SectionDesc out_sd  = sd;
         out_sd.file_offset  = cur;
         out_sds.push_back(out_sd);
-        cur += sd.compressed_size;
+        cur += (sd.compressed_size + 7) & ~uint64_t(7);
     }
     ::fsync(out_fd);
     ::close(out_fd);
@@ -271,7 +314,8 @@ void CoordinatorServer::run_nfs(
     }
     toc.finalize(writer, /*generation=*/1, live_genomes, live_genomes,
                  /*prev_toc_offset=*/0,
-                 catalog_root_id, accession_root_id, tombstone_root_id);
+                 catalog_root_id, accession_root_id, tombstone_root_id,
+                 fhdr.file_uuid_lo, fhdr.file_uuid_hi);
     writer.flush();
 
     spdlog::info("coordinator-nfs: {} written successfully", output_path.string());

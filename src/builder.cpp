@@ -1,4 +1,5 @@
 #include <genopack/archive.hpp>
+#include <genopack/source_signature.hpp>
 #include <genopack/aamer_counter.hpp>
 #include <genopack/accx.hpp>
 #include <genopack/oph_sketch.hpp>
@@ -161,6 +162,9 @@ bool from_gpk_try_verbatim_reuse(const std::filesystem::path& source,
     if (sfh->build_params_hash != new_params) return false;   // params/section-set changed
 
     Toc toc = TocReader::read(src);
+    // A legacy archive has no build-time identities to reuse. Re-read its lossless
+    // genome sequences so the new build carries an SSIG for every live source.
+    if (!has_complete_build_signatures(toc)) return false;
 
     std::filesystem::path partial = output;
     partial += ".partial";
@@ -348,8 +352,10 @@ struct ArchiveBuilder::Impl {
         FastaStats  stats;
     };
 
-    explicit Impl(const std::filesystem::path& dir, Config c)
-        : archive_dir(dir), cfg(c), next_genome_id(c.starting_genome_id)
+    uint32_t first_shard_id, first_section_id;
+    Impl(const std::filesystem::path& dir, Config c, uint32_t first_shard, uint32_t first_section)
+        : archive_dir(dir), cfg(c), next_genome_id(c.starting_genome_id),
+          first_shard_id(first_shard), first_section_id(first_section)
     {
         // Determine output .gpk path
         if (dir.extension() == ".gpk")
@@ -379,7 +385,8 @@ struct ArchiveBuilder::Impl {
             tax.emplace(std::string(acc), std::string(t));
         });
         // One BuildRecord per source genome; the sequence is streamed in finalize().
-        src_reader_->scan_genome_accessions([&](std::string_view acc, GenomeId) {
+        src_reader_->scan_genome_accessions([&](std::string_view acc, GenomeId gid) {
+            if (src_reader_->is_deleted(gid)) return;
             BuildRecord r;
             r.accession = std::string(acc);
             auto it = tax.find(r.accession);
@@ -431,11 +438,13 @@ struct ArchiveBuilder::Impl {
 
         AppendWriter app_writer;
         TocWriter    toc;
-        uint64_t next_section_id = 1;
-        ShardId  current_shard_id = 0;
+        uint64_t next_section_id = first_section_id;
+        ShardId  current_shard_id = first_shard_id;
 
         std::vector<GenomeMeta> catalog_rows;
+        std::vector<SourceSignature> signatures;
         catalog_rows.reserve(total_records);
+        signatures.reserve(total_records);
         std::vector<std::pair<std::string, GenomeId>> accession_pairs;
         accession_pairs.reserve(total_records);
         std::unordered_map<std::string, std::string> taxonomy_map;
@@ -519,6 +528,7 @@ struct ArchiveBuilder::Impl {
                 // is gone). Without this they ship resolvable-but-sketchless.
                 std::vector<std::pair<SectionDesc, std::vector<GenomeId>>> restored_shards;
 
+                MmapFileReader legacy_partial;
                 while (meta_ok && genomes_restored < ck_genome_count) {
                     ShardCkptHdr shdr{};
                     if (std::fread(&shdr, sizeof(shdr), 1, mf) != 1) { meta_ok = false; break; }
@@ -540,6 +550,7 @@ struct ArchiveBuilder::Impl {
                     if (cfg.build_sketch) restored_shards.push_back({sd, {}});
                     shard_id_to_section_id[shdr.shard_id] = shdr.section_id;
 
+                    std::unique_ptr<ShardReader> legacy_shard;
                     for (uint32_t gi = 0; gi < shdr.n_genomes && meta_ok; ++gi) {
                         GenomeCkptFixed gf{};
                         if (std::fread(&gf, sizeof(gf), 1, mf) != 1) { meta_ok = false; break; }
@@ -557,6 +568,26 @@ struct ArchiveBuilder::Impl {
                             meta_ok = false; break;
                         }
 
+                        SourceSignature signature{};
+                        if (gf._ckpt_pad0 == SEC_SSIG) {
+                            if (std::fread(&signature, sizeof(signature), 1, mf) != 1 ||
+                                signature.genome_id != gf.genome_id || !signature.contigs) {
+                                meta_ok = false;
+                                break;
+                            }
+                        } else if (gf._ckpt_pad0 == 0) {
+                            // Older checkpoints retain the original lossless FASTA in their shards.
+                            if (!legacy_shard) {
+                                if (!legacy_partial.data()) legacy_partial.open(partial_path);
+                                legacy_shard = std::make_unique<ShardReader>();
+                                legacy_shard->open(legacy_partial.data(), sd.file_offset, sd.compressed_size);
+                            }
+                            signature = source_signature(gf.genome_id, legacy_shard->fetch_genome(gf.genome_id));
+                        } else {
+                            meta_ok = false;
+                            break;
+                        }
+                        signatures.push_back(signature);
                         GenomeMeta meta{};
                         meta.genome_id         = gf.genome_id;
                         meta.genome_type       = gf.genome_type;
@@ -681,10 +712,11 @@ struct ArchiveBuilder::Impl {
                     taxonomy_map.clear();
                     kmer_pairs.clear();
                     source_row_indices.clear();
+                    signatures.clear();
                     shard_id_to_section_id.clear();
                     toc = TocWriter{};
-                    next_section_id  = 1;
-                    current_shard_id = 0;
+                    next_section_id  = first_section_id;
+                    current_shard_id = first_shard_id;
                     next_genome_id   = cfg.starting_genome_id;
                     total_records    = pending.size();
                 }
@@ -792,6 +824,7 @@ struct ArchiveBuilder::Impl {
                 gf.contamination_x10  = cm.contamination_x10;
                 gf.date_added         = cm.date_added;
                 gf.genome_type        = cm.genome_type;
+                gf._ckpt_pad0         = SEC_SSIG;
                 gf.accession_len      = static_cast<uint16_t>(acc.size());
                 gf.taxonomy_len       = static_cast<uint16_t>(tax.size());
                 std::memcpy(gf.kmer4, kp.second.data(), sizeof(gf.kmer4));
@@ -799,6 +832,7 @@ struct ArchiveBuilder::Impl {
                 std::fwrite(&gf, sizeof(gf), 1, ckpt_meta_file);
                 if (gf.accession_len) std::fwrite(acc.data(),  1, gf.accession_len, ckpt_meta_file);
                 if (gf.taxonomy_len)  std::fwrite(tax.data(),  1, gf.taxonomy_len,  ckpt_meta_file);
+                std::fwrite(&signatures[i], sizeof(SourceSignature), 1, ckpt_meta_file);
             }
             std::fflush(ckpt_meta_file);
 
@@ -921,6 +955,7 @@ struct ArchiveBuilder::Impl {
             uint64_t    input_row_index;
             FastaStats  stats;
             std::string fasta;
+            SourceSignature signature;
             OPHDualSketchResult sketch;                    // populated when build_sketch (single-k)
             std::vector<OPHDualSketchResult> sketches_mk;  // populated when multi_k_sketch
             std::vector<ContigProfile> long_profiles;      // long-contig TNF profiles for GCOV (worker-computed)
@@ -1141,9 +1176,10 @@ struct ArchiveBuilder::Impl {
                             }
                         }
                         d.item = ChunkItem{*t.record, t.gid, t.input_row_index,
-                                           stats, std::move(fasta), std::move(sk), std::move(sks_mk),
+                                           stats, std::move(fasta), {}, std::move(sk), std::move(sks_mk),
                                            std::move(lprof),
                                            std::move(aamers), std::move(fmh)};
+                        d.item->signature = source_signature(t.gid, d.item->fasta);
                         // SCC core_dup excess — score here (FASTA alive); finalize_genus reads
                         // the stored value (item.fasta is freed by flush_staging_buf before it runs).
                         if (build_contam_panel) {
@@ -1740,6 +1776,7 @@ struct ArchiveBuilder::Impl {
                                       static_cast<ShardId>(current_shard_id - 1),
                                       genomes_in_current_shard++});
                 source_row_indices.push_back(item.input_row_index);
+                signatures.push_back(item.signature);
                 catalog_rows.push_back(meta);
                 accession_pairs.emplace_back(item.record.accession, item.genome_id);
                 kmer_pairs.emplace_back(item.genome_id, item.stats.kmer4_profile);
@@ -2051,6 +2088,9 @@ struct ArchiveBuilder::Impl {
         mw.seek_to(meta_base);  // so section.file_offset values match the NFS file
 
         // Write CATL section
+        if (std::any_of(signatures.begin(), signatures.end(), [](const auto& s) { return !s.contigs; }))
+            throw std::runtime_error("cannot publish build: invalid source FASTA for an accepted genome");
+        toc.add_section(write_source_signatures(mw, next_section_id++, signatures));
         uint64_t catalog_root_id = 0;
         {
             CatalogSectionWriter csw;
@@ -2395,7 +2435,11 @@ struct ArchiveBuilder::Impl {
 };
 
 ArchiveBuilder::ArchiveBuilder(const std::filesystem::path& dir, Config cfg)
-    : impl_(std::make_unique<Impl>(dir, cfg))
+    : ArchiveBuilder(dir, std::move(cfg), 0, 1)
+{}
+ArchiveBuilder::ArchiveBuilder(const std::filesystem::path& dir, Config cfg,
+                               uint32_t first_shard_id, uint32_t first_section_id)
+    : impl_(std::make_unique<Impl>(dir, std::move(cfg), first_shard_id, first_section_id))
 {}
 ArchiveBuilder::~ArchiveBuilder() = default;
 

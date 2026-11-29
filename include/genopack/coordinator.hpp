@@ -9,6 +9,14 @@
 
 namespace genopack {
 
+// A registered worker writes its local genome, shard and section identifiers
+// directly into the shared archive. Reservations survive worker restarts.
+struct CoordinatorRange {
+    uint32_t slot, first_genome, first_shard, first_section, section_limit;
+};
+CoordinatorRange reserve_worker_range(const std::filesystem::path& dir, const std::string& key,
+                                      uint64_t input_count);
+
 // ── CoordinatorServer ─────────────────────────────────────────────────────────
 // Started by `genopack coordinator -o <file> --nfs-dir <dir> --workers N`.
 // Writes FileHeader immediately. Allocates offsets via NFS manifest protocol.

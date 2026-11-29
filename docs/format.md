@@ -566,3 +566,9 @@ Returned by `DerepView::check(pack)`:
 ### Versioning
 
 `format_major` bumps for incompatible changes; `format_minor` bumps for additive ones (new optional sections). Readers must reject unknown `format_major` and accept higher `format_minor` (ignoring unknown sections).
+
+### SSIG and SCAL version 1
+
+SSIG records are 56 bytes each. They contain a 64-bit native genome ID, a 64-bit total bp count including ambiguous bases, a 64-bit contig count, and the 32-byte whole-contig multiset SHA-256. Numeric fields use the GPK ABI. Each worker can contribute a section. Merging genome ID namespaces rebases SSIG together with the catalog. Native exports resolve the stored IDs through ACCX and omit tombstoned genomes. They fail on incomplete live coverage.
+
+SCAL binds the per-part global canonical mapping to its source directory and provided TSV evidence. Its 112-byte header contains a 32-bit source part, a reserved 32-bit zero, three 32-byte SHA-256 digests (parent directory, identities TSV, canonical TSV) and a 64-bit total source genome count. Identity mappings within this part are implicit. Each explicit override contains a 64-bit native genome ID, 32-bit canonical part, 32-bit accession byte length and the accession bytes. Section item count records the number of overrides. The reader expands self-maps and joins SSIG to provide a complete live-source projection. New sources require a fresh global mapping. Merging independently canonicalized parts into a new part namespace also requires a new global mapping.

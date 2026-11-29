@@ -24,6 +24,7 @@ pkg_check_modules(ZSTD REQUIRED libzstd)
 
 # zlib (for gzip decompression)
 find_package(ZLIB REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 # xxhash — required by derep_view (.gpd reader)
 find_path(Xxhash_INCLUDE_DIR xxhash.h
@@ -95,6 +96,9 @@ add_library(genopack_lib STATIC
   src/shard.cpp
 
   src/builder.cpp
+  src/source_signature.cpp
+  src/source_identity_update.cpp
+  src/check/parse_fasta.cpp
   src/archive.cpp
   src/archive_set_reader.cpp
   src/derep_view.cpp
@@ -150,6 +154,7 @@ if(SPDLOG_INCLUDE_DIR)
 endif()
 
 target_link_libraries(genopack_lib PUBLIC
+  OpenSSL::Crypto
   ${ZSTD_LIBRARIES}
   ZLIB::ZLIB
   pthread
@@ -331,11 +336,10 @@ set_target_properties(genopack_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(genopack_shared SHARED src/genopack_so_stub.cpp)
 set_target_properties(genopack_shared PROPERTIES OUTPUT_NAME "genopack")
 target_include_directories(genopack_shared PUBLIC include)
-target_link_options(genopack_shared PRIVATE
-    -Wl,--whole-archive $<TARGET_FILE:genopack_lib> -Wl,--no-whole-archive)
-add_dependencies(genopack_shared genopack_lib)
+target_link_libraries(genopack_shared PRIVATE
+    -Wl,--whole-archive genopack_lib -Wl,--no-whole-archive)
 target_link_libraries(genopack_shared PUBLIC
-    ${ZSTD_LIBRARIES} ZLIB::ZLIB pthread)
+    ${ZSTD_LIBRARIES} ZLIB::ZLIB OpenSSL::Crypto pthread)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(genopack_shared PUBLIC OpenMP::OpenMP_CXX)
 endif()
@@ -357,6 +361,9 @@ install(TARGETS genopack_lib genopack_shared DESTINATION lib)
 install(DIRECTORY include/genopack DESTINATION include)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME genopack-source-signatures
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/source_signatures.py
+            $<TARGET_FILE:genopack> ${CMAKE_CURRENT_BINARY_DIR})
 add_test(NAME genopack-unify-lineage-override
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/unify_lineage_override.py
           $<TARGET_FILE:genopack> ${CMAKE_CURRENT_BINARY_DIR})

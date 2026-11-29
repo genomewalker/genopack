@@ -1,4 +1,5 @@
 #include <genopack/merger.hpp>
+#include <genopack/source_signature.hpp>
 #include <genopack/string_collision_heap.hpp>
 #include <genopack/accx.hpp>
 #include <genopack/cidx.hpp>
@@ -37,11 +38,18 @@
 namespace genopack {
 
 void merge_archives(const std::vector<std::filesystem::path>& inputs,
+                    const std::filesystem::path& output, bool remap_genome_ids, bool merge_cidx,
+                    const std::string& spill_dir, const std::string& ncbi_taxdump_dir) {
+    merge_archives(inputs, output, remap_genome_ids, merge_cidx, spill_dir, ncbi_taxdump_dir, 0, 1);
+}
+
+void merge_archives(const std::vector<std::filesystem::path>& inputs,
                     const std::filesystem::path& output,
                     bool remap_genome_ids,
                     bool merge_cidx,
                     const std::string& spill_dir,
-                    const std::string& ncbi_taxdump_dir)
+                    const std::string& ncbi_taxdump_dir,
+                    uint32_t first_shard_id, uint32_t first_section_id)
 {
     if (inputs.empty())
         throw std::runtime_error("merge_archives: no inputs");
@@ -90,7 +98,7 @@ void merge_archives(const std::vector<std::filesystem::path>& inputs,
     std::vector<uint32_t> sid_offsets(archives.size(), 0);
     {
         GenomeId next_gid = 0;
-        uint32_t next_sid = 0;
+        uint32_t next_sid = first_shard_id;
         for (size_t i = 0; i < archives.size(); ++i) {
             gid_offsets[i] = remap_genome_ids ? next_gid : 0;
             sid_offsets[i] = next_sid;
@@ -135,7 +143,7 @@ void merge_archives(const std::vector<std::filesystem::path>& inputs,
     std::vector<ShrdJob>     shrd_jobs;
     std::vector<BulkCopyJob> kmrx_jobs;
     uint64_t shrd_end_offset = sizeof(FileHeader);
-    uint64_t next_section_id = 1;
+    uint64_t next_section_id = first_section_id;
 
     for (size_t i = 0; i < archives.size(); ++i) {
         uint32_t sid_off = sid_offsets[i];
@@ -421,6 +429,13 @@ void merge_archives(const std::vector<std::filesystem::path>& inputs,
     mw.create(meta_tmp_path.data());
     mw.seek_to(meta_start_offset);  // so all section.file_offset values are NFS-relative
 
+    for (size_t i = 0; i < archives.size(); ++i) {
+        for (const auto* sec : archives[i].toc.find_by_type(SEC_SSIG)) {
+            auto rows = read_source_signatures(archives[i].mmap, *sec);
+            for (auto& row : rows) row.genome_id += gid_offsets[i];
+            toc_out.add_section(write_source_signatures(mw, next_section_id++, rows));
+        }
+    }
     uint64_t catalog_root_id = 0;
     {
         CatalogSectionWriter csw;

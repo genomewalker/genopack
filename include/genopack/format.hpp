@@ -14,6 +14,8 @@ static constexpr uint16_t FORMAT_MINOR = 0;
 // verbatim; a mismatch means the file was written on an incompatible ABI (P26).
 static constexpr uint64_t ENDIAN_ABI_TAG = 0x0102040810204080ull;
 
+static constexpr uint32_t SEC_SSIG = 0x47495353u; // "SSIG" - per-source whole-contig multiset identity
+static constexpr uint32_t SEC_SCAL = 0x4C414353u; // "SCAL" - source to global canonical accession
 static constexpr uint32_t SEC_SHRD = 0x44524853u; // "SHRD"
 static constexpr uint32_t SEC_CATL = 0x4C544143u; // "CATL"
 static constexpr uint32_t SEC_ACCX = 0x58434341u; // "ACCX"
