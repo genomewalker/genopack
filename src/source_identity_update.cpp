@@ -227,6 +227,23 @@ void stage_append(const fs::path &path, const fs::path &tmp, const MmapFileReade
     ArchiveReader archive;
     archive.open(path, OpenMode::Lookup);
     auto rows = load_rows(archive, identities, canonical, j.provenance.part);
+    const auto existing = base.find_by_type(SEC_SSIG);
+    if (!existing.empty()) {
+        std::unordered_map<GenomeId, const SourceSignature *> supplied;
+        for (const auto &row : rows.signatures)
+            supplied.emplace(row.genome_id, &row);
+        for (const auto *sec : existing) {
+            for (const auto &native : read_source_signatures(original, *sec)) {
+                if (archive.is_deleted(native.genome_id))
+                    continue;
+                auto it = supplied.find(native.genome_id);
+                require(it != supplied.end() && it->second->bp == native.bp &&
+                            it->second->contigs == native.contigs && it->second->digest == native.digest,
+                        "supplied identities conflict with existing native source signatures");
+                supplied.erase(it);
+            }
+        }
+    }
     require(digest_file(identities) == j.provenance.signatures &&
                 digest_file(canonical) == j.provenance.mapping,
             "source identity inputs changed during import");
@@ -274,6 +291,13 @@ void sync_dir(const fs::path &dir) {
     require(rc == 0, "directory fsync failed");
 }
 } // namespace
+
+std::string source_directory_sha256(const fs::path &path) {
+    MmapFileReader file;
+    file.open(path);
+    auto tail = bounded_tail(file, file.size());
+    return hex(digest_bytes(file.data() + tail.toc_offset, file.size() - tail.toc_offset));
+}
 
 void update_source_identities(const fs::path &path, const fs::path &identities,
                               const fs::path &canonical, uint32_t part,

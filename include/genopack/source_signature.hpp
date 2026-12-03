@@ -27,6 +27,7 @@ SectionDesc write_source_signatures(AppendWriter &writer, uint64_t section_id,
                                     const std::vector<SourceSignature> &rows);
 std::vector<SourceSignature> read_source_signatures(const MmapFileReader &file,
                                                     const SectionDesc &section);
+std::string source_directory_sha256(const std::filesystem::path &archive);
 void export_source_signatures(const std::filesystem::path &archive, std::ostream &output);
 void export_source_canonicals(const std::filesystem::path &archive, std::ostream &output);
 // Callback views are valid for the duration of the callback. Returns false if

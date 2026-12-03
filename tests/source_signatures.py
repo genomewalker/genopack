@@ -164,6 +164,15 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2] if len(sys.argv) > 2 else None)
     )
     assert signatures(rebuilt) == expected
     sid, old = directory(archive)
+    assert run("source-directory-sha256", archive).strip() == sid
+    empty = d / "empty.acc"
+    empty.touch()
+    empty_fasta = d / "empty.fa"
+    run("extract", archive, "--accessions-file", empty, "-o", empty_fasta)
+    assert empty_fasta.read_bytes() == b""
+    run("extract", archive, "--accession", "../escape", "--output-dir", d / "out", success=False)
+    run("dedup", archive, "--groups", archive, "--dry-run", success=False)
+    assert directory(archive)[0] == sid
     ids = d / "ids.tsv"
     run("source-signatures", archive, "-o", ids)
     canon = d / "canon.tsv"
@@ -196,6 +205,14 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2] if len(sys.argv) > 2 else None)
             success=success,
         )
 
+    original_ids = ids.read_text()
+    old_hash = expected["D"][2]
+    ids.write_text(original_ids.replace(old_hash, "0" * 64))
+    canon.write_text(routes().replace(old_hash, "0" * 64))
+    update(False)
+    assert directory(staged)[0] == sid
+    ids.write_text(original_ids)
+    canon.write_text(routes())
     update(False, "0" * 64)
     canon.write_text(routes().replace("B\t4\tA", "B\t4\tC"))
     update(False)

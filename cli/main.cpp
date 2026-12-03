@@ -474,10 +474,11 @@ static int cmd_extract(const std::string& archive_dir,
             if (!line.empty()) q.accessions.push_back(line);
     }
 
+    const bool has_selection = !accessions_file.empty() || !q.accessions.empty();
     // An accession list needs only the lookup sections; the filter path reads quality columns.
     const auto t_open = std::chrono::steady_clock::now();
     ArchiveSetReader ar = open_archive_auto(archive_dir,
-                                            q.accessions.empty() ? OpenMode::Full : OpenMode::Lookup);
+                                            !has_selection ? OpenMode::Full : OpenMode::Lookup);
     spdlog::info("Opened {} part(s) in {:.1f} s", ar.part_count(),
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count());
 
@@ -499,7 +500,7 @@ static int cmd_extract(const std::string& archive_dir,
                << taxonomy << '\n';
             ++nm;
         };
-        if (q.accessions.empty()) {
+        if (!has_selection) {
             ar.scan_genome_catalog(emit_manifest_row);
         } else {
             for (const auto& acc : q.accessions) {
@@ -515,7 +516,7 @@ static int cmd_extract(const std::string& archive_dir,
         if (out_fasta.empty() && out_dir.empty()) return 0;
     }
 
-    if (!out_dir.empty() && q.accessions.empty()) {
+    if (!out_dir.empty() && !has_selection) {
         spdlog::error("--output-dir requires --accession or --accessions-file");
         return 1;
     }
@@ -523,7 +524,11 @@ static int cmd_extract(const std::string& archive_dir,
     if (!out_dir.empty()) {
         std::unordered_set<std::string> seen;
         std::vector<std::string> uniq;
-        for (auto& a : q.accessions) if (seen.insert(a).second) uniq.push_back(std::move(a));
+        for (auto& a : q.accessions) {
+            if (std::filesystem::path(a).has_parent_path() || a.find('\0') != std::string::npos)
+                throw std::runtime_error("accession cannot be used as an output filename");
+            if (seen.insert(a).second) uniq.push_back(std::move(a));
+        }
         if (uniq.size() < q.accessions.size())
             spdlog::warn("Ignoring {} repeated accession(s)", q.accessions.size() - uniq.size());
         q.accessions = std::move(uniq);
@@ -537,7 +542,7 @@ static int cmd_extract(const std::string& archive_dir,
         out_stream = &out_file;
     }
 
-    if (!q.accessions.empty()) {
+    if (has_selection) {
         namespace fs = std::filesystem;
         if (!out_dir.empty()) fs::create_directories(out_dir);
         const bool want_mask = out_dir.empty() && concat && emit_nmask;
@@ -968,6 +973,11 @@ static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::s
         if (!errors[p].empty())
             throw std::runtime_error("dedup: " + reader.part_paths()[p].string() + ": " + errors[p]);
 
+    if (std::filesystem::exists(groups_path)) {
+        for (const auto& part : reader.part_paths())
+            if (std::filesystem::equivalent(part, groups_path))
+                throw std::runtime_error("dedup: group report would overwrite an input archive");
+    }
     std::ofstream tsv(groups_path);
     if (!tsv) throw std::runtime_error("dedup: cannot write " + groups_path);
     tsv << "candidate_group\tpart\tgenome_id\taccession\tgenome_length\toph_fingerprint\tsequence_hash\tcompleteness\taction\n";
@@ -1009,6 +1019,7 @@ static int cmd_dedup(const std::string& archive_path, bool dry_run, const std::s
         }
     }
     tsv.close();
+    if (!tsv) throw std::runtime_error("dedup: failed to write group report: " + groups_path);
 
     spdlog::info("dedup: scanned {} genomes in {} part(s), {} fingerprint+length candidate groups, "
                  "{} confirmed by sequence hash ({} spanning parts), {} candidates distinct, {} to remove; "
@@ -3719,6 +3730,10 @@ int main(int argc, char** argv) {
 
     std::string identity_archive, identity_output, identity_input, canonical_input, expected_directory;
     uint32_t identity_part = 0;
+    auto* directory_hash = app.add_subcommand("source-directory-sha256",
+        "Print the SHA-256 of the current archive directory and tail");
+    directory_hash->add_option("archive", identity_archive)->required();
+    directory_hash->callback([&]() { std::cout << genopack::source_directory_sha256(identity_archive) << '\n'; });
     for (bool canonical : {false, true}) {
         auto* export_cmd = app.add_subcommand(canonical ? "source-canonicals" : "source-signatures",
             canonical ? "Export live source-to-global canonical mappings as TSV" :
