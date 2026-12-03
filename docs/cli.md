@@ -168,7 +168,7 @@ genopack extract mydb.gpk [filters] -o out.fasta
 
 With accessions, every name is resolved from the indexes first. Each shard holding a requested genome is read once with a single large read, and shards from all parts are decoded in parallel. Absent and tombstoned accessions are listed at the end and do not change the exit status; the log shows the first 20, and `--not-found` lists all of them. Decode and write failures exit 1. `--output-dir` writes a repeated accession once.
 
-On NFS the output, not reading or decompression, sets the speed of `--output-dir`: file creates in one directory are serialised by the NFS client, and each close flushes the file. Writing to a local disk is several times faster. `-o --unordered` uses about as much memory as `--output-dir` and is faster than ordered `-o`, but not faster than `--output-dir`.
+An empty accession file selects zero genomes. For a large accession list, `-o --unordered` streams complete genomes as workers finish.
 
 ---
 
@@ -878,7 +878,7 @@ genopack coordinator -o mydb.gpk --workers 64 --nfs-dir /shared/manifests/
 | `--workers` | required | Expected number of worker manifests |
 | `--nfs-dir` | required | Shared directory where workers drop manifests |
 
-### Whole-source sequence identity
+## Whole-source sequence identity
 
 `genopack build` computes a SHA-256 signature while reading each accepted source genome, before representative selection. The archive stores one SSIG record per genome ID. The calculation uppercases every contig, hashes the complete sequence including ambiguous bases, and sorts the (length, digest) pairs while retaining duplicates. The final SHA-256 input concatenates each length as eight big-endian bytes followed by its 32-byte digest. FASTA wrapping, headers, source order, and contig order do not affect the signature. Reverse-complementing a sequence can change it.
 
@@ -886,12 +886,13 @@ Export each newly built part, choose one canonical accession per identical signa
 
 ```sh
 genopack source-signatures part_0.gpk -o part_0.identities.tsv
+source_directory_sha256=$(genopack source-directory-sha256 part_0.gpk)
 genopack add-source-signatures staged/part_0.gpk --part 0 \
   --input part_0.identities.tsv --canonical-map part_0.canonical.tsv \
   --expect-directory-sha256 "$source_directory_sha256"
 genopack source-canonicals staged/part_0.gpk -o readback.tsv
 ```
 
-The identity TSV header is `accession bp contigs contig_multiset_sha256`, separated by tabs. The canonical TSV header is `accession source_part canonical_accession canonical_part sequence_sha256`, also tab-separated. Supply precisely one row per live source accession in that part, including self-maps. For legacy parts, supply previously verified sequence digests from the same archive generation. The importer binds the supplied evidence to the SHA-256 of the original active TOC bytes followed by the 128-byte tail, verifies coverage and checks same-part canonical identities. Global finalization is responsible for verifying cross-part targets.
+The identity TSV header is `accession bp contigs contig_multiset_sha256`, separated by tabs. The canonical TSV header is `accession source_part canonical_accession canonical_part sequence_sha256`, also tab-separated. Supply precisely one row per live source accession in that part, including self-maps. For legacy parts, supply previously verified sequence digests from the same archive generation. The importer binds the supplied evidence to the SHA-256 of the original active TOC bytes followed by the 128-byte tail, verifies coverage and checks same-part canonical identities. Any previously stored SSIG rows for live genomes must agree with the supplied values. Global finalization is responsible for verifying cross-part targets.
 
-Import into an independently staged, writable regular file. The command preserves existing sequence and lookup sections, appends replacement identity sections and writes a new TOC generation. An interrupted write retains an adjacent sparse `.source-identity.pending` recovery file. Reissue the same command with the same inputs to complete that generation. To read mappings in C++, call `genopack::visit_source_canonicals` from `genopack/source_signature.hpp`. Its callback receives source accession, canonical accession and hexadecimal SHA-256. A false return indicates a legacy archive without SCAL. Invalid identity data raises an exception.
+Use an independently staged, writable copy of each part. Coordinate writers so that the archive has a single updater. The command preserves existing sequence and lookup sections, appends replacement identity sections and writes a new TOC generation. An interrupted write retains an adjacent sparse `.source-identity.pending` recovery file. Reissue the same command with the same inputs to complete that generation. To read mappings in C++, call `genopack::visit_source_canonicals` from `genopack/source_signature.hpp`. Its callback receives source accession, canonical accession and hexadecimal SHA-256. A false return indicates a legacy archive without SCAL. Invalid identity data raises an exception.

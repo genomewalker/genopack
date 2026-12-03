@@ -15,7 +15,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y cmake ninja-build gcc g++ ccache \
-            libzstd-dev libxxhash-dev zlib1g-dev git
+            libzstd-dev libxxhash-dev libssl-dev zlib1g-dev git
 
       - name: Cache ccache
         uses: actions/cache@v4

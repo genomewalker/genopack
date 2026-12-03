@@ -50,7 +50,7 @@ See the [documentation site](https://genomewalker.github.io/genopack/) for the f
 
 **Dependencies** (fetched by CMake FetchContent): spdlog, unordered_dense, mimalloc; CLI11 and Eigen3 are fetched only when no system copy is found.
 
-**System dependencies:** `cmake ≥ 3.20`, `zstd` (pkg-config), `zlib`, `xxhash` headers (required; set `Xxhash_INCLUDE_DIR` if not found), `libdeflate` (optional, faster gzip), OpenMP (optional), Python 3 (tests), C++20 compiler.
+**System dependencies:** `cmake ≥ 3.20`, `zstd` (pkg-config), `zlib`, OpenSSL development headers and libcrypto, `xxhash` headers (required; set `Xxhash_INCLUDE_DIR` if not found), `libdeflate` (optional, faster gzip), OpenMP (optional), Python 3 (tests), C++20 compiler.
 
 ```bash
 git clone https://github.com/genomewalker/genopack
@@ -87,6 +87,16 @@ Works on a single `.gpk` file or on a directory of `part_*.gpk` (multipart set).
 genopack inspect mydb.gpk           # per-archive sketch summary + estimated preload bytes
 genopack inspect parts_dir/         # iterate all part_*.gpk under a directory
 ```
+
+### Compare exact source genomes
+
+Each new build records a SHA-256 signature for every accepted genome. Equal signatures identify genomes with the same uppercase contigs, including repeated contigs, regardless of record order or wrapping.
+
+```bash
+genopack source-signatures mydb.gpk -o identities.tsv
+```
+
+For multipart collections, choose one canonical accession per signature across all parts. The [source identity workflow](docs/cli.md#whole-source-sequence-identity) describes importing the mapping and looking up aliases while preserving the original accessions.
 
 ### Extract by accession
 
@@ -239,6 +249,10 @@ genopack merge -l <(ls parts/*.gpk) -o merged.gpk
 | Command | Description |
 |---------|-------------|
 | `build` | Build a new archive from TSV |
+| `source-signatures` | Export exact SHA-256 contig-multiset signatures for live genomes |
+| `source-directory-sha256` | Identify the archive generation for a source-identity import |
+| `add-source-signatures` | Attach verified signatures and a collection-wide canonical mapping to a staged archive |
+| `source-canonicals` | Export the canonical accession and source part for each live accession |
 | `merge` | Merge multiple `.gpk` archives (parallel `pwrite`) |
 | `stat` | Show archive statistics |
 | `inspect` | Report SKCH layout and preload memory cost |

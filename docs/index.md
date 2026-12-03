@@ -45,6 +45,7 @@ if (g) std::cout << g->fasta;
 | **Single archive** | One `.gpk` file replaces millions of per-genome files on NFS |
 | **Multipart sets** | Directories containing `part_*.gpk` are read as one logical archive |
 | **zstd shards** | Auto, shared-dict, reference-delta, MEM-delta, and 2-bit-pack codecs |
+| **Source identity** | SHA-256 contig-multiset signatures and collection-wide exact aliases for live accessions |
 | **O(1) lookup** | FNV-1a hash table (ACCX) + direct index (GIDX) for genome fetch |
 | **Contig index** | CIDX maps every contig accession → genome_id at ~150M queries/s |
 | **Taxonomy** | Per-accession lineage strings (TAXN) + full tree (TXDB); NCBI taxdump + columnar binary export |

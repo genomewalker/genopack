@@ -28,9 +28,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 # xxhash — required by derep_view (.gpd reader)
 find_path(Xxhash_INCLUDE_DIR xxhash.h
-  HINTS /usr/local/include /usr/include
-        /maps/projects/fernandezguerra/apps/opt/conda/envs/bioinfo/include
-        ENV CONDA_PREFIX
+  HINTS ENV CONDA_PREFIX
   PATH_SUFFIXES include)
 if(NOT Xxhash_INCLUDE_DIR)
   message(FATAL_ERROR "xxhash.h not found. Install xxhash or set Xxhash_INCLUDE_DIR.")
@@ -364,6 +362,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME genopack-source-signatures
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/source_signatures.py
             $<TARGET_FILE:genopack> ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(genopack-source-signatures PROPERTIES LABELS "unit")
 add_test(NAME genopack-unify-lineage-override
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/unify_lineage_override.py
           $<TARGET_FILE:genopack> ${CMAKE_CURRENT_BINARY_DIR})
