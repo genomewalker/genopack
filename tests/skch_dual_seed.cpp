@@ -21,6 +21,8 @@
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 #include "test_utils.hpp"
 
 using namespace genopack;
@@ -143,6 +145,45 @@ int main() {
 
         for (int i = 0; i < kN; ++i)
             require(seen[i] == 1, "genome row not visited exactly once");
+    }
+
+    // 3b. Frames read through a file descriptor give the same sketches as the mapping,
+    //     and a descriptor that cannot deliver the frame falls back to the mapping.
+    {
+        MmapFileReader mm;
+        mm.open(gpk_path);
+        std::vector<GenomeId> ids;
+        for (int i = 0; i < kN; ++i) ids.push_back(static_cast<GenomeId>(i + 1));
+
+        auto collect = [&](int fd, bool multi_k) {
+            SkchReader r;
+            r.open(mm.data(), sd.file_offset, sd.compressed_size, fd);
+            std::vector<std::vector<uint16_t>> out(kN);
+            std::vector<int> seen(kN, 0);
+            auto take = [&](size_t row, const SketchResult& sr) {
+                #pragma omp critical
+                {
+                    seen[row]++;
+                    out[row].assign(sr.sig, sr.sig + sr.sketch_size);
+                    out[row].insert(out[row].end(), sr.sig2, sr.sig2 + sr.sketch_size);
+                    out[row].push_back(static_cast<uint16_t>(sr.n_real_bins));
+                }
+            };
+            if (multi_k) r.sketch_for_ids_multi_k(ids, kSketchSize,
+                             [&](size_t row, uint32_t, const SketchResult& sr) { take(row, sr); });
+            else         r.sketch_for_ids(ids, kK, kSketchSize, take);
+            for (int i = 0; i < kN; ++i) require(seen[i] == 1, "fd path: genome not visited exactly once");
+            return out;
+        };
+
+        const int null_fd = ::open("/dev/null", O_RDONLY);
+        require(null_fd >= 0, "cannot open /dev/null");
+        for (bool multi_k : {false, true}) {
+            const auto from_map  = collect(-1, multi_k);
+            require(collect(mm.fd(), multi_k) == from_map, "pread frames differ from mapped frames");
+            require(collect(null_fd, multi_k) == from_map, "short read did not fall back to the mapping");
+        }
+        ::close(null_fd);
     }
 
     // 4. Synthesise an SKC3 magic payload and assert rejection.

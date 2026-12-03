@@ -1715,7 +1715,8 @@ std::optional<SketchResult> ArchiveReader::sketch_for(GenomeId genome_id) const 
                 for (const auto& desc : impl_->skch_descs_) {
                     impl_->skch_readers_.emplace_back();
                     impl_->skch_readers_.back().open(impl_->mmap_.data(),
-                                                     desc.file_offset, desc.compressed_size);
+                                                     desc.file_offset, desc.compressed_size,
+                                                     impl_->mmap_.fd());
                 }
                 impl_->skch_loaded_ = true;
             }
@@ -1775,7 +1776,8 @@ std::optional<SketchResult> ArchiveReader::sketch_for(GenomeId genome_id,
                 for (const auto& desc : impl_->skch_descs_) {
                     impl_->skch_readers_.emplace_back();
                     impl_->skch_readers_.back().open(impl_->mmap_.data(),
-                                                     desc.file_offset, desc.compressed_size);
+                                                     desc.file_offset, desc.compressed_size,
+                                                     impl_->mmap_.fd());
                 }
                 impl_->skch_loaded_ = true;
             }
@@ -1808,7 +1810,8 @@ void ArchiveReader::sketch_for_ids(const std::vector<GenomeId>& sorted_ids,
                 for (const auto& desc : impl_->skch_descs_) {
                     impl_->skch_readers_.emplace_back();
                     impl_->skch_readers_.back().open(impl_->mmap_.data(),
-                                                     desc.file_offset, desc.compressed_size);
+                                                     desc.file_offset, desc.compressed_size,
+                                                     impl_->mmap_.fd());
                 }
                 impl_->skch_loaded_ = true;
             }
@@ -1846,7 +1849,8 @@ void ArchiveReader::sketch_for_ids_multi_k(const std::vector<GenomeId>& sorted_i
                 for (const auto& desc : impl_->skch_descs_) {
                     impl_->skch_readers_.emplace_back();
                     impl_->skch_readers_.back().open(impl_->mmap_.data(),
-                                                     desc.file_offset, desc.compressed_size);
+                                                     desc.file_offset, desc.compressed_size,
+                                                     impl_->mmap_.fd());
                 }
                 impl_->skch_loaded_ = true;
             }

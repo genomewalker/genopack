@@ -1,6 +1,7 @@
 #include <genopack/skch.hpp>
 #include <zstd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -699,11 +700,12 @@ void SkchReader::sketch_for_ids(const std::vector<GenomeId>& sorted_ids,
             const off_t foff = static_cast<off_t>(sec_file_off_ + fd.data_offset);
             while (got < fd.compressed_size) {
                 ssize_t n = pread(src_fd_, cbuf.data() + got, fd.compressed_size - got, foff + got);
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) { ok = false; break; }
                 got += static_cast<size_t>(n);
             }
-            if (!ok) continue;
-            csrc = cbuf.data();
+            // A failed or short read uses the mapping; the frame is never dropped.
+            csrc = ok ? cbuf.data() : section_base_ + fd.data_offset;
         } else {
             csrc = section_base_ + fd.data_offset;
         }
@@ -803,11 +805,12 @@ void SkchReader::sketch_for_ids_multi_k(const std::vector<GenomeId>& sorted_ids,
             const off_t foff = static_cast<off_t>(sec_file_off_ + fd.data_offset);
             while (got < fd.compressed_size) {
                 ssize_t n = pread(src_fd_, cbuf.data() + got, fd.compressed_size - got, foff + got);
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) { ok = false; break; }
                 got += static_cast<size_t>(n);
             }
-            if (!ok) continue;
-            csrc = cbuf.data();
+            // A failed or short read uses the mapping; the frame is never dropped.
+            csrc = ok ? cbuf.data() : section_base_ + fd.data_offset;
         } else {
             csrc = section_base_ + fd.data_offset;
         }
