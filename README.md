@@ -389,10 +389,6 @@ if (status.kind == genopack::RepStatus::Kind::Member) {
 }
 ```
 
-## GTDB R232 release 1.1
-
-The [representative-pack build notes](release-tools/r232-1.1/) identify the Genopack builds and utilities used for the 12-part release.
-
 ## License
 
 MIT
